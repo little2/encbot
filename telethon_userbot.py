@@ -12,7 +12,7 @@ from typing import Awaitable, Callable
 from telethon import TelegramClient, errors, events, functions, types, utils
 from telethon.sessions import StringSession
 from tgfileid import TelegramFileId
-from utils.chat_membership import BotKickedError
+from utils.chat_membership import BotKickedError, UserbotRestrictedError
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +198,13 @@ class TelethonUserbot:
         except errors.UserAlreadyParticipantError:
             return
 
+    async def resolve_bot_id(self, bot_name: str) -> int:
+        """Resolve a configured bot username before inviting or promoting it."""
+        account = await self.client.get_entity(f"@{bot_name.lstrip('@')}")
+        if not isinstance(account, types.User) or not account.bot:
+            raise ValueError(f"@{bot_name.lstrip('@')} is not a bot")
+        return account.id
+
     async def ensure_bot_admin(self, chat_id: int, bot_id: int, bot_name: str) -> None:
         """Invite the application bot if needed and promote it in this chat."""
         chat = await self._resolve_chat(chat_id)
@@ -208,6 +215,8 @@ class TelethonUserbot:
             await self._promote_bot(chat, bot_peer)
         except errors.UserKickedError as exc:
             raise BotKickedError() from exc
+        except errors.UserRestrictedError as exc:
+            raise UserbotRestrictedError() from exc
 
     async def _promote_bot(self, chat, bot_peer) -> None:
         try:

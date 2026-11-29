@@ -179,16 +179,82 @@ def _get_shared_chat_config(name: str) -> dict[str, Any]:
 
 
 #取件码及预览发送群组
-zttower_terminal_channel = _get_shared_chat_config("zttower_terminal_channel")
-TERMINAL_CHANNEL_ID = int(os.getenv("TERMINAL_CHANNEL_ID", str(zttower_terminal_channel.get("chat_id", 0))))
-TERMINAL_CHANNEL_ID = int(TERMINAL_CHANNEL_ID or 0)
-TERMINAL_CHANNEL_THREAD_ID = int(zttower_terminal_channel.get("thread_id", 0) or 0)
+'''
+{
+	"terminal_channels": {
+        "zttatai2bot": {
+            "chat_id": -1004341122577,
+            "thread_id": 0,
+            "invite_link": "",
+            "admin_bot": "zttatai2bot",
+            "course": "TERMINAL"
+        },
+        "zttatai5bot": {
+            "chat_id": -1004427982027,
+            "thread_id": 0,
+            "invite_link": "",
+            "admin_bot": "zttatai5bot",
+            "course": "TERMINAL"
+        },
+        "zttower7bot": {
+            "chat_id": -1004483544632,
+            "thread_id": 0,
+            "invite_link": "",
+            "admin_bot": "zttower7bot",
+            "course": "TERMINAL"
+        }
+    }
+}
+
+'''
+
+
+
+
+
+
+
+
+async def _configure_terminal_channel(bot_name: str) -> None:
+	global TERMINAL_CHANNEL_ID, TERMINAL_CHANNEL_THREAD_ID, AIRPORT_LOBBY_GROUP_ID
+	terminal_chat_id = 0
+	terminal_thread_id = 0
+	lobby_chat_id = 0
+
+
+	terminal_channels_dict = SharedConfig.get("terminal_channels")
+	if not isinstance(terminal_channels_dict, dict):
+		terminal_channels_dict = {}
+	for channel_config in terminal_channels_dict.values():
+		if not isinstance(channel_config, dict):
+			continue
+		if channel_config.get("admin_bot") == bot_name:
+			terminal_chat_id = int(channel_config.get("chat_id", 0) or 0)
+			terminal_thread_id = int(channel_config.get("thread_id", 0) or 0)
+			print(f"找到航站频道配置: chat_id={terminal_chat_id}, thread_id={terminal_thread_id}", flush=True)
+			break
+
+	TERMINAL_CHANNEL_ID = int(os.getenv("TERMINAL_CHANNEL_ID", terminal_chat_id))
+	TERMINAL_CHANNEL_THREAD_ID = int(os.getenv("TERMINAL_CHANNEL_THREAD_ID", terminal_thread_id))
+	if TERMINAL_CHANNEL_ID:
+		chat_lookup_bot = shadow_bot if shadow_bot is not None else bot
+		terminal_chat = await _telegram_call_with_retry(
+			"get terminal linked chat",
+			lambda: chat_lookup_bot.get_chat(chat_id=TERMINAL_CHANNEL_ID),
+		)
+		lobby_chat_id = int(terminal_chat.linked_chat_id or 0)
+		print(f"航站频道 {TERMINAL_CHANNEL_ID} 关联的讨论群 chat_id={lobby_chat_id}", flush=True)
+		if not lobby_chat_id:
+			print(f"⚠️ [AIRPORT_LOBBY] 航站频道 {TERMINAL_CHANNEL_ID} 未关联讨论群，保留原大厅配置。", flush=True)
+
+
+	AIRPORT_LOBBY_GROUP_ID = int(os.getenv("AIRPORT_LOBBY_GROUP_ID", lobby_chat_id))
+	AIRPORT_LOBBY_GROUP_ID = int(AIRPORT_LOBBY_GROUP_ID or 0)
+
+
 
 TERMINAL_CHANNEL_ID_2 = int(os.getenv("TERMINAL_CHANNEL_ID_2", 0))
 
-zttower_airport_lobby_group = _get_shared_chat_config("zttower_airport_lobby_group")
-AIRPORT_LOBBY_GROUP_ID = int(os.getenv("AIRPORT_LOBBY_GROUP_ID", str(zttower_airport_lobby_group.get("chat_id", 0))))
-AIRPORT_LOBBY_GROUP_ID = int(AIRPORT_LOBBY_GROUP_ID or 0)
 
 zttower_duty_free_group = _get_shared_chat_config("zttower_duty_free_group")
 AIRPORT_DUTY_FREE_GROUP_ID =  int(os.getenv("AIRPORT_DUTY_FREE_GROUP_ID", str(zttower_duty_free_group.get("chat_id", 0))))
@@ -268,6 +334,19 @@ bot = Bot(
 dp = Dispatcher()
 
 backup_bot = None
+
+shadow_bot = None
+shadow_bot_info = SharedConfig.get("shadow")
+
+if shadow_bot_info:
+	shadow_bot_token = shadow_bot_info.get('bot_token')
+	shadow_bot = Bot(
+		token=shadow_bot_token,
+		session=telegram_session,
+		default=DefaultBotProperties(link_preview_is_disabled=True),
+	)
+
+
 BACKUP_LOCK = asyncio.Lock()
 
 database_admin_commands = DatabaseAdminCommands(
@@ -2931,26 +3010,23 @@ async def _forward_encoded_if_whitelisted(
 				"if_spoiler": if_spoiler,
 			}
 
+			terminal_channels_dict = SharedConfig.get("terminal_channels")
+			if not isinstance(terminal_channels_dict, dict):
+				terminal_channels_dict = {}
+			for channel_config in terminal_channels_dict.values():
+				if not isinstance(channel_config, dict):
+					continue
 
-			# print(f"Sending preview to first channel: {preview_batch_settings}", flush=True)
-			published_message = await _send_encoded_preview_message(
-				preview_batch_settings,
-			)
-			print(f"Sent preview to first channel: success", flush=True)
-
-
-			if TERMINAL_CHANNEL_ID_2 != 0:
+				preview_batch_settings2 = preview_batch_settings.copy()
+				preview_batch_settings2["chat_id"] = channel_config.get("chat_id")
+				# print(f"Sending preview to secondary channel: {preview_batch_settings2}", flush=True)
 				try:
-					preview_batch_settings2 = preview_batch_settings.copy()
-					preview_batch_settings2["chat_id"] = TERMINAL_CHANNEL_ID_2
-					# print(f"Sending preview to secondary channel: {preview_batch_settings2}", flush=True)
-					await _send_encoded_preview_message(preview_batch_settings2)
-					print(f"Sent preview to secondary channel: success,TERMINAL_CHANNEL_ID_2={TERMINAL_CHANNEL_ID_2}", flush=True)
+					if channel_config.get("admin_bot") == bot_name:
+						published_message = await _send_encoded_preview_message(preview_batch_settings2)
+					else:
+						await _send_encoded_preview_message(preview_batch_settings2)
 				except Exception as exc:
-					print(f"Failed to send preview to secondary channel: {exc}")
-			else:
-				print(f"No secondary channel configured, TERMINAL_CHANNEL_ID_2={TERMINAL_CHANNEL_ID_2}", flush=True)
-
+					print(f"Failed to send preview to channel {channel_config.get('chat_id')}: {exc}")
 
 			return success_result(published_message, "preview")
 		elif preview_show:
@@ -3125,6 +3201,8 @@ async def _notify_duty_free_new_batch(
 	batch_content: str,
 	selected_tags: list[str] | None = None,
 ) -> None:
+	if shadow_bot is None:
+		return
 	normalized_batch_id = str(batch_id or "").strip()
 	if AIRPORT_DUTY_FREE_GROUP_ID == 0:
 		print(
@@ -3175,7 +3253,7 @@ async def _notify_duty_free_new_batch(
 	try:
 		await _telegram_call_with_retry(
 			"send new batch to airport duty free group",
-			lambda: bot.send_message(
+			lambda: shadow_bot.send_message(
 				chat_id=AIRPORT_DUTY_FREE_GROUP_ID,
 				text=(
 					f"{batch_content}{tag_text}\n\n"
@@ -5303,6 +5381,8 @@ def _next_daily_hot_time(now: datetime) -> datetime:
 
 
 async def _daily_hot_worker() -> None:
+	if shadow_bot is None:
+		return
 	# 不啟用每日熱門列表功能
 	return
 
@@ -5327,7 +5407,7 @@ async def _daily_hot_worker() -> None:
 			hot_message = await _build_hot_message()
 			await _telegram_call_with_retry(
 				"send daily hot list to airport duty free group",
-				lambda: bot.send_message(
+				lambda: shadow_bot.send_message(
 					chat_id=AIRPORT_DUTY_FREE_GROUP_ID,
 					text=hot_message,
 					parse_mode="HTML",
@@ -6636,7 +6716,7 @@ async def _process_join_request(context: AirportJoinContext) -> None:
 
 	await _after_join_approved(context)
 
-@dp.chat_join_request(F.chat.id.in_({AIRPORT_LOBBY_GROUP_ID, TERMINAL_CHANNEL_ID, AIRPORT_DUTY_FREE_GROUP_ID}))
+@dp.chat_join_request(F.chat.id.func(lambda chat_id: chat_id in {AIRPORT_LOBBY_GROUP_ID, TERMINAL_CHANNEL_ID, AIRPORT_DUTY_FREE_GROUP_ID}))
 async def on_airport_join_request(join_request: ChatJoinRequest) -> None:
 	if (
 		AIRPORT_DUTY_FREE_MAINTENANCE
@@ -6731,7 +6811,7 @@ async def _send_lobby_welcome(user: User) -> None:
 		)
 
 
-@dp.chat_member(F.chat.id == AIRPORT_LOBBY_GROUP_ID)
+@dp.chat_member(F.chat.id.func(lambda chat_id: chat_id == AIRPORT_LOBBY_GROUP_ID))
 async def on_airport_member_updated(update: ChatMemberUpdated) -> None:
 	target_user = update.new_chat_member.user
 	target_user_id = int(target_user.id)
@@ -6850,7 +6930,7 @@ def _extract_automatic_forward_source(message: Message) -> tuple[int, int] | Non
 
 
 @dp.message(
-	F.chat.id == AIRPORT_LOBBY_GROUP_ID,
+	F.chat.id.func(lambda chat_id: chat_id == AIRPORT_LOBBY_GROUP_ID),
 	F.is_automatic_forward == True,
 )
 async def on_lobby_channel_auto_forward(message: Message) -> None:
@@ -6888,7 +6968,7 @@ async def on_lobby_channel_auto_forward(message: Message) -> None:
 	)
 
 
-@dp.message(F.chat.id.in_({AIRPORT_LOBBY_GROUP_ID, TERMINAL_CHANNEL_ID, AIRPORT_DUTY_FREE_GROUP_ID}), F.text)
+@dp.message(F.chat.id.func(lambda chat_id: chat_id in {AIRPORT_LOBBY_GROUP_ID, TERMINAL_CHANNEL_ID, AIRPORT_DUTY_FREE_GROUP_ID}), F.text)
 async def on_reward_group_message(message: Message) -> None:
 	if not message.from_user or message.from_user.is_bot:
 		return
@@ -8612,7 +8692,7 @@ async def extract_encode(
 				"SELECT bot_token FROM user_info WHERE user_id = $1",
 				reader_user_id,
 			)
-
+		user_bot_token = None
 		if user_info:
 			print(f"use user bot token for reader_user_id={reader_user_id}, user_bot_token={user_bot_token}")
 			user_bot_token = str(user_info["bot_token"] or "").strip()
@@ -8832,7 +8912,6 @@ async def _check_bot_group_admin_permissions() -> str:
 	groups = (
 		("AIRPORT_LOBBY_GROUP_ID", AIRPORT_LOBBY_GROUP_ID),
 		("TERMINAL_CHANNEL_ID", TERMINAL_CHANNEL_ID),
-		("AIRPORT_DUTY_FREE_GROUP_ID", AIRPORT_DUTY_FREE_GROUP_ID),
 		*(
 			(f"APRON_CHANNEL_ID[{index}]", chat_id)
 			for index, chat_id in enumerate(APRON_CHANNEL_IDS, start=1)
@@ -8844,6 +8923,8 @@ async def _check_bot_group_admin_permissions() -> str:
 		groups=groups,
 		telegram_call=_telegram_call_with_retry,
 		ensure_admin=active_userbot.ensure_bot_admin if active_userbot and active_userbot.user_id else None,
+		shadow_bot=shadow_bot,
+		resolve_bot_id=active_userbot.resolve_bot_id if active_userbot and active_userbot.user_id else None,
 	)
 
 
@@ -8921,23 +9002,26 @@ async def main() -> None:
 	database_keepalive_task = None
 	cache_cleanup_task = asyncio.create_task(SEND_BOT_CACHE.cleanup_worker())
 	try:
-		await _initialize_database()
-		if database_stores.backend == "postgresql":
-			database_keepalive_task = asyncio.create_task(
-				database_keepalive_worker(database_stores),
-				name="database_keepalive",
-			)
 		try:
 			me = await _telegram_call_with_retry("main bot get_me", bot.get_me)
 			bot_name = str(getattr(me, "username", "") or "").strip().lstrip("@")
 			if not bot_name:
 				raise RuntimeError("Telegram get_me 未返回机器人用户名，停止启动")
 
+			await _configure_terminal_channel(bot_name)
 			print(f"🤖 Bot started as @{bot_name}", flush=True)
 		except Exception as exc:
-			print(f"❌ Failed to get bot name: {exc}", flush=True)
+			print(f"❌ Failed to initialize bot name or airport chat configuration: {exc}", flush=True)
 			return
 
+		await _initialize_database()
+		if database_stores.backend == "postgresql":
+			database_keepalive_task = asyncio.create_task(
+				database_keepalive_worker(database_stores),
+				name="database_keepalive",
+			)
+
+		# 如果人型机器人有使用
 		if os.getenv("USERBOT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}:
 			from telethon_userbot import TelethonUserbot
 			userbot = TelethonUserbot.from_env(_on_userbot_message)
@@ -8972,6 +9056,8 @@ async def main() -> None:
 		
 		hot_worker = asyncio.create_task(_daily_hot_worker())
 
+
+		# 如果 video bot 启用
 		video_bot_enabled = str(
 			os.getenv("VIDEO_BOT_ENABLED", "false") or "false"
 		).strip().lower() in {"1", "true", "yes", "on"}
@@ -8999,10 +9085,9 @@ async def main() -> None:
 
 			video_bot_task.add_done_callback(report_video_bot_result)
 
+		# 如果 备份机器人 启用
 		if BACKUP_BOT_TOKEN:
-
 			from backup_bot import start_backup_bot
-
 			async def update_backup_bot_name(username: str, _backup_bot: Bot) -> None:
 				global BACKUP_BOT_NAME, backup_bot
 				BACKUP_BOT_NAME = username

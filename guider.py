@@ -7,7 +7,7 @@ WEBHOOK_HOST 为公网 HTTPS 来源地址，WEBHOOK_PATH 只能包含字母、�
 下划线、连字符和斜线。PORT 默认 8080，监听地址 GUIDER_WEBHOOK_HOST
 默认 0.0.0.0；GET / 可用于 Render 健康检查。
 黑名单及上传批次存储通过 aiogram 的依赖注入提供给消息处理函数。
-消息会查询已有的 user_blacklist 表，媒体消息还会查询 batch 表；不创建表或保存消息。
+消息会查询已有的 user_blacklist 表，媒体消息还会查询 user_info、batch 表；不创建表或保存消息。
 """
 
 import asyncio
@@ -78,6 +78,7 @@ def webhook_settings() -> tuple[str, str, str, int] | None:
 def webhook_app(
     bot: Bot, path: str,
     blacklist_store: BlacklistStore, batch_store: BatchStore,
+    database_pool: asyncpg.Pool,
 ) -> web.Application:
     app = web.Application()
 
@@ -88,18 +89,21 @@ def webhook_app(
     handler = SimpleRequestHandler(
         dispatcher=dp, bot=bot, handle_in_background=False,
         blacklist_store=blacklist_store, batch_store=batch_store,
+        database_pool=database_pool,
     )
     handler.register(app, path=path)
-    setup_application(app, dp, bot=bot, blacklist_store=blacklist_store, batch_store=batch_store)
+    setup_application(app, dp, bot=bot, blacklist_store=blacklist_store, batch_store=batch_store,
+                      database_pool=database_pool)
     return app
 
 
 async def run_webhook(
     bot: Bot, settings: tuple[str, str, str, int],
     blacklist_store: BlacklistStore, batch_store: BatchStore,
+    database_pool: asyncpg.Pool,
 ) -> None:
     url, path, host, port = settings
-    runner = web.AppRunner(webhook_app(bot, path, blacklist_store, batch_store))
+    runner = web.AppRunner(webhook_app(bot, path, blacklist_store, batch_store, database_pool))
     loop = asyncio.get_running_loop()
     stopped = asyncio.Event()
     loop.add_signal_handler(signal.SIGTERM, stopped.set)
@@ -122,14 +126,23 @@ async def run_webhook(
 @dp.message(F.photo | F.video | F.document | F.audio | F.voice | F.animation | F.sticker | F.video_note)
 async def on_media(
     message: Message, blacklist_store: BlacklistStore, batch_store: BatchStore,
+    database_pool: asyncpg.Pool,
 ) -> None:
     if not message.from_user:
         logging.warning("文字消息没有发送者，无法检查黑名单")
         return
     if await blacklist_store.is_blocked(message.from_user.id):
         return
-    upload_count = await batch_store.count_by_uploader(message.from_user.id)
-    tower = "zttatai2bot" if upload_count >= 50 else "zttatai5bot"
+
+    known_user = await database_pool.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM user_info WHERE user_id = $1)",
+        message.from_user.id,
+    )
+    if known_user:
+        tower = "zttower7bot"
+    else:
+        upload_count = await batch_store.count_by_uploader(message.from_user.id)
+        tower = "zttatai1bot" if upload_count >= 50 else "zttatai5bot"
 
 
     text = f'''
@@ -201,11 +214,12 @@ async def main() -> None:
             batch_store = batch_store_from_pool(db)
 
             if settings:
-                await run_webhook(bot, settings, blacklist_store, batch_store)
+                await run_webhook(bot, settings, blacklist_store, batch_store, db)
             else:
                 await bot.delete_webhook(drop_pending_updates=False)
                 await dp.start_polling(
                     bot, blacklist_store=blacklist_store, batch_store=batch_store,
+                    database_pool=db,
                     close_bot_session=False,
                 )
         finally:

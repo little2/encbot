@@ -71,7 +71,7 @@ class WebhookSettingsTests(unittest.TestCase):
 class WebhookRequestTests(unittest.IsolatedAsyncioTestCase):
     async def test_root_accepts_health_get_and_webhook_post(self):
         bot = Bot(token="123456:TEST_TOKEN")
-        app = guider.webhook_app(bot, "/", MagicMock(), MagicMock())
+        app = guider.webhook_app(bot, "/", MagicMock(), MagicMock(), MagicMock())
         client = TestClient(TestServer(app))
         await client.start_server()
         self.addAsyncCleanup(client.close)
@@ -87,7 +87,7 @@ class WebhookRequestTests(unittest.IsolatedAsyncioTestCase):
         request = AsyncMock(return_value=True)
         blacklist = MagicMock(is_blocked=AsyncMock(return_value=False))
         batches = MagicMock(count_by_uploader=AsyncMock(return_value=7))
-        app = guider.webhook_app(bot, "/telegram/guider", blacklist, batches)
+        app = guider.webhook_app(bot, "/telegram/guider", blacklist, batches, MagicMock())
         client = TestClient(TestServer(app))
         await client.start_server()
         self.addAsyncCleanup(client.close)
@@ -127,7 +127,7 @@ class WebhookLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(guider.web, "AppRunner", return_value=runner),
             patch.object(guider.web, "TCPSite", return_value=site),
         ):
-            task = asyncio.create_task(guider.run_webhook(bot, settings, MagicMock(), MagicMock()))
+            task = asyncio.create_task(guider.run_webhook(bot, settings, MagicMock(), MagicMock(), MagicMock()))
             await asyncio.wait_for(ready.wait(), timeout=1)
             site.start.assert_awaited_once()
             bot.set_webhook.assert_awaited_once_with(
@@ -141,7 +141,7 @@ class WebhookLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_main_selects_webhook_and_closes_resources(self):
         db = SimpleNamespace(fetchval=AsyncMock(return_value=1), close=AsyncMock())
-        bot = SimpleNamespace(session=SimpleNamespace(close=AsyncMock()), delete_webhook=AsyncMock())
+        bot = SimpleNamespace(set_my_commands=AsyncMock(), session=SimpleNamespace(close=AsyncMock()), delete_webhook=AsyncMock())
         blacklist = MagicMock()
         batches = MagicMock()
         with (
@@ -161,7 +161,7 @@ class WebhookLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await guider.main()
         run.assert_awaited_once_with(
             bot, ("https://example.com/hook", "/hook", "0.0.0.0", 8080),
-            blacklist, batches,
+            blacklist, batches, db,
         )
         poll.assert_not_awaited()
         bot.delete_webhook.assert_not_awaited()
@@ -180,7 +180,7 @@ class WebhookLifecycleTests(unittest.IsolatedAsyncioTestCase):
         ):
             await guider.run_webhook(
                 bot, ("https://example.com/hook", "/hook", "127.0.0.1", 9000),
-                MagicMock(), MagicMock(),
+                MagicMock(), MagicMock(), MagicMock(),
             )
         runner.cleanup.assert_awaited_once()
 
@@ -196,6 +196,6 @@ class WebhookLifecycleTests(unittest.IsolatedAsyncioTestCase):
         ):
             await guider.run_webhook(
                 bot, ("https://example.com/hook", "/hook", "127.0.0.1", 9000),
-                MagicMock(), MagicMock(),
+                MagicMock(), MagicMock(), MagicMock(),
             )
         runner.cleanup.assert_awaited_once()

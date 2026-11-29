@@ -20,6 +20,7 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
         self.bot = Bot(token="123456:TEST_TOKEN")
         self.blacklist = SimpleNamespace(is_blocked=AsyncMock(return_value=False))
         self.batches = SimpleNamespace(count_by_uploader=AsyncMock(return_value=7))
+        self.database = SimpleNamespace(fetchval=AsyncMock(return_value=False))
         self.request = AsyncMock(return_value=True)
         self.request_patch = patch.object(self.bot.session, "make_request", self.request)
         self.request_patch.start()
@@ -41,6 +42,7 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
         }, context={"bot": self.bot})
         await guider.dp.feed_update(
             self.bot, update, blacklist_store=self.blacklist, batch_store=self.batches,
+            database_pool=self.database,
         )
 
     async def test_service_command_replies_with_service_station(self):
@@ -114,7 +116,7 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
             "caption": "说明文字",
         })
         self.assertEqual(self.request.await_count, 1)
-        self.assertIn("@zttower18bot", self.request.await_args.args[1].text)
+        self.assertIn("@zttatai5bot", self.request.await_args.args[1].text)
         self.assertTrue(self.request.await_args.args[1].protect_content)
         self.blacklist.is_blocked.assert_awaited_once_with(456)
         self.batches.count_by_uploader.assert_awaited_once_with(456)
@@ -125,6 +127,36 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
             "photo": [{"file_id": "id", "file_unique_id": "unique", "width": 1, "height": 1}],
         })
         self.batches.count_by_uploader.assert_not_awaited()
+        self.database.fetchval.assert_not_awaited()
+        self.request.assert_not_awaited()
+
+    async def test_known_user_uses_tower7_without_counting_uploads(self):
+        self.database.fetchval.return_value = True
+        await self.feed_message({
+            "photo": [{"file_id": "id", "file_unique_id": "unique", "width": 1, "height": 1}],
+        })
+        self.assertIn("@zttower7bot", self.request.await_args.args[1].text)
+        self.batches.count_by_uploader.assert_not_awaited()
+        self.database.fetchval.assert_awaited_once_with(
+            "SELECT EXISTS(SELECT 1 FROM user_info WHERE user_id = $1)", 456,
+        )
+
+    async def test_unknown_user_upload_threshold(self):
+        for count, tower in ((49, "zttatai5bot"), (50, "zttatai1bot"), (51, "zttatai1bot")):
+            with self.subTest(count=count):
+                self.batches.count_by_uploader.return_value = count
+                await self.feed_message({
+                    "photo": [{"file_id": "id", "file_unique_id": "unique", "width": 1, "height": 1}],
+                })
+                self.assertIn(f"@{tower}", self.request.await_args.args[1].text)
+
+    async def test_user_info_failure_does_not_choose_fallback_tower(self):
+        self.database.fetchval.side_effect = RuntimeError("user_info unavailable")
+        with self.assertRaisesRegex(RuntimeError, "user_info unavailable"):
+            await self.feed_message({
+                "photo": [{"file_id": "id", "file_unique_id": "unique", "width": 1, "height": 1}],
+            })
+        self.batches.count_by_uploader.assert_not_awaited()
         self.request.assert_not_awaited()
 
     async def test_video_note_gets_media_reply(self):
@@ -134,7 +166,7 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
             },
         })
         self.assertEqual(self.request.await_count, 1)
-        self.assertIn("@zttower18bot", self.request.await_args.args[1].text)
+        self.assertIn("@zttatai5bot", self.request.await_args.args[1].text)
 
 
 class GuiderStartupTests(unittest.IsolatedAsyncioTestCase):
@@ -145,7 +177,7 @@ class GuiderStartupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_connects_passes_and_closes_database(self):
         db = SimpleNamespace(fetchval=AsyncMock(return_value=1), close=AsyncMock())
-        bot = SimpleNamespace(session=SimpleNamespace(close=AsyncMock()), delete_webhook=AsyncMock())
+        bot = SimpleNamespace(set_my_commands=AsyncMock(), session=SimpleNamespace(close=AsyncMock()), delete_webhook=AsyncMock())
         blacklist = SimpleNamespace(is_blocked=AsyncMock())
         batches = SimpleNamespace(count_by_uploader=AsyncMock())
         with (
@@ -163,14 +195,14 @@ class GuiderStartupTests(unittest.IsolatedAsyncioTestCase):
         make_blacklist.assert_called_once_with(db)
         make_batches.assert_called_once_with(db)
         poll.assert_awaited_once_with(
-            bot, blacklist_store=blacklist, batch_store=batches, close_bot_session=False,
+            bot, blacklist_store=blacklist, batch_store=batches, database_pool=db, close_bot_session=False,
         )
         db.close.assert_awaited_once()
         bot.session.close.assert_awaited_once()
 
     async def test_database_failure_closes_resources_without_polling(self):
         db = SimpleNamespace(fetchval=AsyncMock(side_effect=RuntimeError("database offline")), close=AsyncMock())
-        bot = SimpleNamespace(session=SimpleNamespace(close=AsyncMock()))
+        bot = SimpleNamespace(set_my_commands=AsyncMock(), session=SimpleNamespace(close=AsyncMock()))
         with (
             patch.dict("os.environ", {"GUIDER_BOT_TOKEN": "token", "DATABASE_URL": "postgresql://test"}, clear=True),
             patch.object(guider, "Bot", return_value=bot),

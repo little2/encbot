@@ -458,11 +458,13 @@ class _ReceivedMediaStore:
             return row is not None
 
     async def is_accepted(self, file_unique_id: str) -> bool:
+        cutoff = int(time.time()) - 30 * 24 * 60 * 60
         async with self.database.transaction() as conn:
             row = await conn.fetchrow("""
                 SELECT 1 AS found FROM received_media
-                WHERE file_unique_id = $1 AND status = 'accepted' LIMIT 1
-            """, str(file_unique_id))
+                WHERE file_unique_id = $1 AND status = 'accepted'
+                    AND accepted_at >= $2 LIMIT 1
+            """, str(file_unique_id), cutoff)
             return row is not None
 
     @staticmethod
@@ -517,8 +519,22 @@ class _ReceivedMediaStore:
                         thumb_file_unique_id, thumb_phash, created_at, status,
                         media_type, media_id, bot_id, accepted_at
                     ) VALUES {', '.join(values)}
-                    ON CONFLICT(file_unique_id) DO NOTHING RETURNING file_unique_id
-                """, *params)
+                    ON CONFLICT(file_unique_id) DO UPDATE SET
+                        file_id=excluded.file_id, file_type=excluded.file_type,
+                        duration=excluded.duration, first_user_id=excluded.first_user_id,
+                        source_chat_id=excluded.source_chat_id,
+                        source_message_id=excluded.source_message_id,
+                        batch_id=excluded.batch_id, thumb_file_id=excluded.thumb_file_id,
+                        thumb_file_unique_id=excluded.thumb_file_unique_id,
+                        thumb_phash=excluded.thumb_phash, created_at=excluded.created_at,
+                        status='pending', accepted_at=NULL,
+                        media_type=COALESCE(excluded.media_type, received_media.media_type),
+                        media_id=COALESCE(excluded.media_id, received_media.media_id),
+                        bot_id=COALESCE(excluded.bot_id, received_media.bot_id)
+                    WHERE received_media.status='accepted'
+                      AND received_media.accepted_at < ${len(params) + 1}
+                    RETURNING file_unique_id
+                """, *params, int(time.time()) - 30 * 24 * 60 * 60)
                 inserted_ids = {str(row["file_unique_id"]) for row in inserted}
                 conflicts = [value for value in unique_ids if value not in inserted_ids]
                 if conflicts:

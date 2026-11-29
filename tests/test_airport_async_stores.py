@@ -147,6 +147,45 @@ class AirportStoreContract:
         self.assertEqual(await store.release_pending_batch("batch"), 1)
         self.assertEqual(await store.get_batch_ids(["a", "b"]), {"a": "batch"})
 
+    async def test_accepted_lookup_expires_after_thirty_days(self):
+        store = self.stores.received_media
+        await store.claim_batch([media("recent", 1)], 1, "batch")
+        await store.accept_batch(["recent"], "batch")
+        with patch("utils.airport_async_stores.time.time", return_value=NOW + 30 * 24 * 60 * 60):
+            self.assertTrue(await store.is_accepted("recent"))
+        with patch("utils.airport_async_stores.time.time", return_value=NOW + 30 * 24 * 60 * 60 + 1):
+            self.assertFalse(await store.is_accepted("recent"))
+
+    async def test_expired_accepted_media_can_be_reaccepted_with_new_timestamp(self):
+        store = self.stores.received_media
+        await store.claim_batch([media("repeat", 1)], 1, "old")
+        await store.accept_batch(["repeat"], "old")
+        with patch("utils.airport_async_stores.time.time", return_value=NOW + 30 * 24 * 60 * 60):
+            self.assertEqual(await store.claim_batch([media("repeat", 2)], 2, "boundary"), ["repeat"])
+        renewed_at = NOW + 30 * 24 * 60 * 60 + 1
+        with patch("utils.airport_async_stores.time.time", return_value=renewed_at):
+            self.assertEqual(await store.claim_batch([media("repeat", 2)], 2, "new"), [])
+            self.assertEqual(await store.claim_batch([media("repeat", 3)], 3, "concurrent"), ["repeat"])
+            self.assertEqual(await store.accept_batch(["repeat"], "new"), 1)
+            self.assertTrue(await store.is_accepted("repeat"))
+        async with self.stores._database.transaction() as conn:
+            row = await conn.fetchrow("SELECT * FROM received_media WHERE file_unique_id=$1", "repeat")
+        self.assertEqual(row["accepted_at"], renewed_at)
+        self.assertEqual(row["batch_id"], "new")
+
+    async def test_conflict_rolls_back_expired_media_reclaim(self):
+        store = self.stores.received_media
+        await store.claim_batch([media("expired", 1)], 1, "old")
+        await store.accept_batch(["expired"], "old")
+        with patch("utils.airport_async_stores.time.time", return_value=NOW + 31 * 24 * 60 * 60):
+            await store.claim_batch([media("recent", 2)], 2, "recent-batch")
+            await store.accept_batch(["recent"], "recent-batch")
+            self.assertEqual(await store.claim_batch(
+                [media("expired", 3), media("recent", 4)], 3, "mixed"), ["recent"])
+        async with self.stores._database.transaction() as conn:
+            row = await conn.fetchrow("SELECT * FROM received_media WHERE file_unique_id=$1", "expired")
+        self.assertEqual((row["batch_id"], row["accepted_at"], row["status"]), ("old", NOW, "accepted"))
+
     async def test_taohua_finalization_is_atomic_when_claim_is_missing(self):
         store = self.stores.received_media
         self.assertEqual(

@@ -5,7 +5,7 @@ from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from utils.chat_membership import BotKickedError, get_chat_member
+from utils.chat_membership import BotKickedError, UserbotRestrictedError, get_chat_member
 
 
 class ControlPanel:
@@ -22,23 +22,48 @@ class ControlPanel:
 			Awaitable[Any],
 		],
 		ensure_admin: Callable[[int, int, str], Awaitable[None]] | None = None,
+		shadow_bot: Bot | None = None,
+		resolve_bot_id: Callable[[str], Awaitable[int]] | None = None,
 	) -> str:
 		control_panel_chat_id = self.config.get("control_channel")
 		notice_text = f"🔔 机器人名称: @{bot_name}\n"
 
-		async def get_bot_status(chat_id: int):
+		async def get_bot_status(chat_id: int, target_id: int = bot.id, target_name: str = bot_name):
+			lookup_bot = (shadow_bot or bot) if target_id != bot.id else bot
 			try:
-				member = await get_chat_member(bot, chat_id, bot.id)
+				member = await get_chat_member(lookup_bot, chat_id, target_id)
+				if member.status == "kicked":
+					raise BotKickedError()
 			except (TelegramBadRequest, TelegramForbiddenError):
 				# Telegram can hide a private chat from a bot that has not joined.
-				if ensure_admin is None:
+				if ensure_admin is None and shadow_bot is None:
 					raise
 			else:
-				if ensure_admin is None or member.status in ("administrator", "creator"):
+				if member.status in ("administrator", "creator") or (ensure_admin is None and shadow_bot is None):
 					return member
 
-			await ensure_admin(chat_id, bot.id, bot_name)
-			return await get_chat_member(bot, chat_id, bot.id)
+			try:
+				if ensure_admin is not None:
+					# The userbot invites missing bots before attempting promotion.
+					await ensure_admin(chat_id, target_id, target_name)
+					member = await get_chat_member(lookup_bot, chat_id, target_id)
+					if member.status in ("administrator", "creator") or shadow_bot is None:
+						return member
+			except BotKickedError:
+				raise
+			except Exception as exc:
+				if shadow_bot is None:
+					raise
+				print(f"⚠️ [userbot 设置管理员失败] chat_id={chat_id}: {exc}；尝试 shadow_bot。", flush=True)
+				try:
+					await self._promote_with_shadow_bot(shadow_bot, chat_id, target_id)
+				except Exception as shadow_exc:
+					raise PermissionError(
+						f"userbot 设置失败: {exc}；shadow_bot 设置失败: {shadow_exc}"
+					) from shadow_exc
+			else:
+				await self._promote_with_shadow_bot(shadow_bot, chat_id, target_id)
+			return await get_chat_member(lookup_bot, chat_id, target_id)
 
 		for setting_name, chat_id in groups:
 			if chat_id == 0:
@@ -52,6 +77,9 @@ class ControlPanel:
 				bot_status = await get_bot_status(chat_id)
 			except BotKickedError as exc:
 				notice_text += f"{setting_name}={chat_id}：{exc}\n"
+				continue
+			except UserbotRestrictedError as exc:
+				notice_text += f"❌[自动设置管理员失败] {setting_name}={chat_id}：{exc}\n"
 				continue
 			except TelegramBadRequest as exc:
 				if "chat not found" in str(exc).lower():
@@ -80,6 +108,35 @@ class ControlPanel:
 			notice_text += (
 				f"✅[群组检查成功] 机器人已在 {setting_name} = {chat_id} 中并具有管理员权限。\n"
 			)
+
+		terminal_channels = self.config.get("terminal_channels")
+		if isinstance(terminal_channels, dict) and terminal_channels:
+			terminal_chat_id = dict(groups).get("TERMINAL_CHANNEL_ID", 0)
+			if not terminal_chat_id:
+				notice_text += "❌[航站管理员配置失败] TERMINAL_CHANNEL_ID 尚未配置。\n"
+			else:
+				seen_names: set[str] = set()
+				for channel_config in terminal_channels.values():
+					if not isinstance(channel_config, dict):
+						continue
+					target_name = str(channel_config.get("admin_bot") or "").strip().lstrip("@")
+					if not target_name or target_name.lower() in seen_names:
+						continue
+					seen_names.add(target_name.lower())
+					try:
+						if target_name.lower() == bot_name.lstrip("@").lower():
+							target_id = bot.id
+						elif resolve_bot_id is not None:
+							target_id = await resolve_bot_id(target_name)
+						else:
+							raise RuntimeError("userbot 未启用，无法解析 admin_bot 用户名并邀请入群")
+						member = await get_bot_status(terminal_chat_id, target_id, target_name)
+						if member.status not in ("administrator", "creator"):
+							raise PermissionError(f"操作后身份仍为 {member.status}")
+					except Exception as exc:
+						notice_text += f"❌[航站管理员配置失败] @{target_name} → {terminal_chat_id}: {exc}\n"
+					else:
+						notice_text += f"✅[航站管理员配置成功] @{target_name} 已在 {terminal_chat_id} 中并具有管理员权限。\n"
 
 		if notice_text:
 			print(notice_text, flush=True)
@@ -111,6 +168,24 @@ class ControlPanel:
 					flush=True,
 				)
 		return notice_text
+
+	@staticmethod
+	async def _promote_with_shadow_bot(shadow_bot: Bot, chat_id: int, bot_id: int) -> None:
+		member = await get_chat_member(shadow_bot, chat_id, shadow_bot.id)
+		if member.status != "administrator" or not member.can_promote_members:
+			raise PermissionError("shadow_bot 在群组中没有添加管理员的权限")
+		# Only delegate rights held by the shadow bot, without allowing further promotion.
+		rights = {
+			name: True
+			for name in (
+				"can_manage_chat", "can_change_info", "can_delete_messages",
+				"can_restrict_members", "can_invite_users", "can_manage_video_chats",
+				"can_post_messages", "can_edit_messages", "can_pin_messages",
+				"can_manage_topics", "can_post_stories", "can_edit_stories", "can_delete_stories",
+			)
+			if getattr(member, name, False)
+		}
+		await shadow_bot.promote_chat_member(chat_id=chat_id, user_id=bot_id, **rights)
 
 	async def send(self, message_text: str) -> None:
 		control_panel_chat_id = self.config.get("control_channel")

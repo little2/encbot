@@ -10,10 +10,19 @@ from telethon import errors, functions, types
 
 import telethon_userbot
 from telethon_userbot import TelethonUserbot
-from utils.chat_membership import BotKickedError
+from utils.chat_membership import BotKickedError, UserbotRestrictedError
 
 
 class TelethonUserbotTests(unittest.TestCase):
+    def test_configured_bot_username_resolves_to_verified_bot_id(self):
+        userbot = TelethonUserbot.__new__(TelethonUserbot)
+        userbot.client = SimpleNamespace(get_entity=AsyncMock(return_value=types.User(id=201, bot=True)))
+        self.assertEqual(asyncio.run(userbot.resolve_bot_id("@example_bot")), 201)
+        userbot.client.get_entity.assert_awaited_once_with("@example_bot")
+        userbot.client.get_entity.return_value = types.User(id=202, bot=False)
+        with self.assertRaisesRegex(ValueError, "is not a bot"):
+            asyncio.run(userbot.resolve_bot_id("human"))
+
     def test_serialized_session_uses_string_session(self):
         resolved = object()
         with patch.object(telethon_userbot, "StringSession", return_value=resolved) as factory:
@@ -37,7 +46,7 @@ class TelethonUserbotTests(unittest.TestCase):
         userbot.user_id = None
         userbot.client = SimpleNamespace(
             start=AsyncMock(),
-            get_me=AsyncMock(return_value=SimpleNamespace(id=123, bot=False)),
+            get_me=AsyncMock(return_value=SimpleNamespace(id=123, bot=False, username="test_user")),
             send_message=AsyncMock(side_effect=RuntimeError("unavailable")),
             run_until_disconnected=AsyncMock(),
             disconnect=AsyncMock(),
@@ -183,6 +192,31 @@ class TelethonUserbotTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             asyncio.run(userbot.ensure_bot_admin(-1000000000042, 101, "example_bot"))
         client.assert_not_awaited()
+
+    def test_spam_restriction_during_invite_or_promotion_has_actionable_error(self):
+        for needs_invite in (True, False):
+            with self.subTest(needs_invite=needs_invite):
+                userbot = TelethonUserbot.__new__(TelethonUserbot)
+                userbot._resolve_chat = AsyncMock(side_effect=[
+                    types.InputPeerChannel(42, 77), types.InputPeerUser(101, 99),
+                ])
+                client = userbot.client = AsyncMock()
+                if needs_invite:
+                    client.get_permissions.side_effect = errors.UserNotParticipantError(None)
+                else:
+                    client.get_permissions.return_value = SimpleNamespace(
+                        is_admin=False, has_left=False, participant=None,
+                    )
+                client.get_entity.return_value = SimpleNamespace(
+                    creator=True, admin_rights=None, broadcast=False,
+                )
+                restricted = errors.UserRestrictedError(None)
+                client.side_effect = restricted
+                with self.assertRaises(UserbotRestrictedError) as caught:
+                    asyncio.run(userbot.ensure_bot_admin(-1000000000042, 101, "example_bot"))
+                self.assertIs(caught.exception.__cause__, restricted)
+                self.assertIn("@SpamBot", str(caught.exception))
+                client.assert_awaited_once()
 
     def test_userbot_stops_when_membership_or_invitation_reports_a_ban(self):
         chat = types.InputPeerChannel(42, 77)

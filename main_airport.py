@@ -1013,7 +1013,7 @@ def _build_keyboard(encoded: str|None = None) -> InlineKeyboardMarkup:
 		buttons.append(
 			InlineKeyboardButton(
 				text="🪧 指路牌",
-				url=f"https://t.me/jczlpbot",
+				url=f"https://t.me/jczlp2bot",
 			)
 		)
 
@@ -3221,7 +3221,7 @@ async def _notify_duty_free_new_batch(
 	else:
 		tag_text = ""
 
-	tower_bot_name = str(bot_name or "jczlpbot").strip().lstrip("@")
+	tower_bot_name = str(bot_name or "jczlp2bot").strip().lstrip("@")
 	# new_flight_keyboard = InlineKeyboardMarkup(
 	# 	inline_keyboard=[[
 	# 		InlineKeyboardButton(
@@ -5122,7 +5122,7 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 								"系统已将你移出原先所在的「镇泰飞机场」「航站大厅」或「免税店」，"
 								"并清除相关通行证数据。\n\n"
 								"这不是黑名单封禁，之后仍可按照届时的入场规则重新申请加入。"
-								"https://t.me/jczlpbot"
+								"https://t.me/jczl2pbot"
 							),
 							# text=(
 							# 	"🛫 机场通知\n\n"
@@ -5155,7 +5155,7 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 				# 				"现已从「镇泰飞机场」「航站大厅」与「免税店」移出。\n\n"
 				# 				"本次属于不活跃成员整理，不是黑名单封禁，"
 				# 				"之后仍可按照届时的入场规则重新申请加入。"
-				# 				"https://t.me/jczlpbot"
+				# 				"https://t.me/jczlp2bot"
 				# 			),
 				# 			parse_mode="HTML",
 				# 		),
@@ -6763,7 +6763,7 @@ async def _send_lobby_welcome(user: User) -> None:
 	tower_url = (
 		f"https://t.me/{bot_name}"
 		if bot_name
-		else "https://t.me/jczlpbot"
+		else "https://t.me/jczlp2bot"
 	)
 	# first_row = [InlineKeyboardButton(text="🛫 飞机场", url=airport_url)]
 	first_row = []
@@ -6788,7 +6788,7 @@ async def _send_lobby_welcome(user: User) -> None:
 			first_row,
 			[
 				InlineKeyboardButton(text="🗼 塔台", url=tower_url),
-				InlineKeyboardButton(text="🪧 指路牌", url="https://t.me/jczlpbot"),
+				InlineKeyboardButton(text="🪧 指路牌", url="https://t.me/jczlp2bot"),
 			],
 		],
 	)
@@ -7900,8 +7900,8 @@ async def on_takeoff_batch_id(callback: CallbackQuery) -> None:
 		await callback.answer("此飞行申请已失效", show_alert=True, cache_time=0)
 		return
 
-	# tower_bot = f"{bot_name}" if bot_name else "jczlpbot"
-	tower_bot = "jczlpbot"
+	# tower_bot = f"{bot_name}" if bot_name else "jczlp2bot"
+	tower_bot = "jczlp2bot"
 	text = f"""
 🎫 <code>{tower_bot}_{batch_id}</code>
 

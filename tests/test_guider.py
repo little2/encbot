@@ -135,14 +135,14 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
         await self.feed_message({
             "photo": [{"file_id": "id", "file_unique_id": "unique", "width": 1, "height": 1}],
         })
-        self.assertIn("@zttower7bot", self.request.await_args.args[1].text)
+        self.assertIn("@di5k31bot", self.request.await_args.args[1].text)
         self.batches.count_by_uploader.assert_not_awaited()
         self.database.fetchval.assert_awaited_once_with(
             "SELECT EXISTS(SELECT 1 FROM user_info WHERE user_id = $1)", 456,
         )
 
     async def test_unknown_user_upload_threshold(self):
-        for count, tower in ((49, "zttatai5bot"), (50, "zttatai1bot"), (51, "zttatai1bot")):
+        for count, tower in ((49, "zttatai5bot"), (50, "zttower14bot"), (51, "zttower14bot")):
             with self.subTest(count=count):
                 self.batches.count_by_uploader.return_value = count
                 await self.feed_message({

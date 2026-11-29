@@ -196,11 +196,11 @@ def _get_shared_chat_config(name: str) -> dict[str, Any]:
             "admin_bot": "zttatai5bot",
             "course": "TERMINAL"
         },
-        "zttower7bot": {
+        "di5k31bot": {
             "chat_id": -1004483544632,
             "thread_id": 0,
             "invite_link": "",
-            "admin_bot": "zttower7bot",
+            "admin_bot": "di5k31bot",
             "course": "TERMINAL"
         }
     }

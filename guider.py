@@ -139,10 +139,10 @@ async def on_media(
         message.from_user.id,
     )
     if known_user:
-        tower = "zttower7bot"
+        tower = "di5k31bot"
     else:
         upload_count = await batch_store.count_by_uploader(message.from_user.id)
-        tower = "zttatai1bot" if upload_count >= 50 else "zttatai5bot"
+        tower = "zttower14bot" if upload_count >= 50 else "zttatai5bot"
 
 
     text = f'''

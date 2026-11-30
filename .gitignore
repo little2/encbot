@@ -230,7 +230,9 @@ cache/
 encbot.code-workspace
 encbot.code-workspace
 .env copy
-.env.backup
+.env.*
 
 # Local PostgreSQL client binaries
 /.local/postgresql/
+
+/.env.normal

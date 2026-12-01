@@ -2088,7 +2088,7 @@ async def _send_all_media_with_bot(
 					sending_bot_info = await sending_bot.get_me()
 					sending_bot_username = str(sending_bot_info.username or "")
 					print(f"[MEDIA_SEND:1616] sending bot info: {sending_bot_username}", flush=True)
-					raise RuntimeError(f"需要先启用跑道 @{sending_bot_username}")
+					raise RuntimeError(f"需要先启用跑道 @{sending_bot_username} (私信机器人)")
 
 				print(f"[MEDIA_SEND:1615] Sending Bot 傳送錯誤 : {exc}", flush=True)
 				if not _is_invalid_media_reference_error(exc):
@@ -2138,7 +2138,7 @@ async def _send_all_media_with_bot(
 		if not sent_messages and not any(item.get("_delivery_state") for item in skipped_items):
 			if "chat not found" in str(exc):
 				info = await sending_bot.get_me()
-				raise RuntimeError(f"需要先启用跑道 @{info.username}") from exc
+				raise RuntimeError(f"需要先启用跑道 @{info.username} (私信机器人)") from exc
 			raise
 		# Items are processed in order. Retain earlier acknowledgements on interruption.
 		completed = len(sent_messages) + len(skipped_items)
@@ -4625,12 +4625,42 @@ async def _is_inactive_candidate(user_id: int, now_timestamp: int) -> bool:
 	)
 
 
-async def _get_inactive_candidates(now_timestamp: int) -> list[tuple[int, UserExpire]]:
-	candidates = [
-		(user_id, user_expire)
-		for user_id, user_expire in (await user_expire_cache.list_users()).items()
-		if await _is_inactive_candidate(user_id, now_timestamp)
-	]
+async def _get_inactive_candidates(
+	now_timestamp: int, *, progress_message=None,
+) -> list[tuple[int, UserExpire]]:
+	last_progress_at = None
+
+	async def report(text: str, *, force: bool = False) -> None:
+		nonlocal last_progress_at
+		now = asyncio.get_running_loop().time()
+		if not force and last_progress_at is not None and now - last_progress_at < 2.0:
+			return
+		last_progress_at = now
+		if progress_message is None:
+			print(f"[INACTIVE_CANDIDATES] {text}", flush=True)
+			return
+		try:
+			await progress_message.edit_text(text)
+		except Exception as exc:
+			print(f"[INACTIVE_CANDIDATES] progress update failed: {exc}", flush=True)
+
+	await report("⏳ 正在读取用户资料，筛选不活跃用户…", force=True)
+	try:
+		users = await user_expire_cache.list_users()
+		total = len(users)
+		candidates = []
+		await report(f"🔎 正在筛选不活跃用户\n进度：0/{total}\n已找到候选：0 人", force=True)
+		for processed, (user_id, user_expire) in enumerate(users.items(), start=1):
+			if await _is_inactive_candidate(user_id, now_timestamp):
+				candidates.append((user_id, user_expire))
+			await report(
+				f"🔎 正在筛选不活跃用户\n进度：{processed}/{total}（{processed * 100 // total}%）\n"
+				f"已找到候选：{len(candidates)} 人"
+			)
+	except Exception:
+		await report("❌ 不活跃用户筛选失败，请稍后重试或检查服务日志。", force=True)
+		raise
+	await report(f"✅ 筛选完成\n已检查：{total}/{total}\n候选：{len(candidates)} 人", force=True)
 	return sorted(
 		candidates,
 		key=lambda item: (item[1].expire_timestamp, item[0]),
@@ -4698,9 +4728,10 @@ async def cmd_inactive_candidate(message: Message, command: CommandObject) -> No
 
 	print(f"开始执行不活跃候选名单查询",flush=True)
 	now_timestamp = int(app_now().timestamp())
-	candidates = await _get_inactive_candidates(now_timestamp)
+	progress_message = await message.reply("⏳ 已开始查询不活跃候选名单…")
+	candidates = await _get_inactive_candidates(now_timestamp, progress_message=progress_message)
 	if not candidates:
-		await message.reply(
+		await progress_message.edit_text(
 			f"目前没有通行证过期超过 {INACTIVE_EXPIRE_DAYS} 天的用户"
 		)
 		return
@@ -4708,11 +4739,12 @@ async def cmd_inactive_candidate(message: Message, command: CommandObject) -> No
 	total = len(candidates)
 	total_pages = (total + INACTIVE_CANDIDATE_PAGE_SIZE - 1) // INACTIVE_CANDIDATE_PAGE_SIZE
 	if page > total_pages:
-		await message.reply(f"❌ 页码超出范围，共 {total_pages} 页")
+		await progress_message.edit_text(f"❌ 页码超出范围，共 {total_pages} 页")
 		return
 
 	start = (page - 1) * INACTIVE_CANDIDATE_PAGE_SIZE
 	page_candidates = candidates[start:start + INACTIVE_CANDIDATE_PAGE_SIZE]
+	await progress_message.edit_text(f"⏳ 筛选完成，共 {total} 位候选；正在查询本页 {len(page_candidates)} 位用户的群成员状态…")
 	lines = [
 		f"🧹 不活跃候选名单（第 {page}/{total_pages} 页，共 {total} 人）",
 		f"条件：通行证过期超过 {INACTIVE_EXPIRE_DAYS} 天",
@@ -4735,7 +4767,7 @@ async def cmd_inactive_candidate(message: Message, command: CommandObject) -> No
 			f"{FormatUtils.format_timestamp_utc8(user_expire.expire_timestamp)}\n"
 			f"飞机场：{airport_status}｜大厅：{lobby_status}"
 		)
-	await message.reply("\n".join(lines))
+	await progress_message.edit_text("\n".join(lines))
 
 
 @dp.message(Command("inactive_cleanup"))
@@ -4974,7 +5006,8 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 
 	async with INACTIVE_CLEANUP_LOCK:
 		now_timestamp = int(app_now().timestamp())
-		candidates = await _get_inactive_candidates(now_timestamp)
+		scan_progress = await notify("⏳ 不活跃用户清理已开始，正在筛选候选名单…")
+		candidates = await _get_inactive_candidates(now_timestamp, progress_message=scan_progress)
 		if not candidates:
 			await notify(
 				f"目前没有通行证过期超过 {INACTIVE_EXPIRE_DAYS} 天的用户"

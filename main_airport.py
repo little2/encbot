@@ -8934,17 +8934,11 @@ async def _update_lobby_description() -> None:
 		return
 	try:
 		description = f'''
-欢迎来到航站大厅！感谢您选择本机场作为您的起飞的地点。🛫
+欢迎来到航站大厅！
 
-您可以通过「塔台」机器人 进行导航，前往以下场所：
-
-✈️ 飞机场 —— 开启您的飞行旅程  
-🛍️ 免税场 —— 文字版及历史班机
-
-📡 目前正在运行的塔台机场人：
+📡 目前正在运行的塔台机器人：
 @{bot_name}
 
-请各位旅客认准以上塔台机器人，并按照指引前往相应场所。
 		'''
 		await _telegram_call_with_retry(
 			"update airport lobby description",

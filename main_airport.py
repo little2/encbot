@@ -932,8 +932,9 @@ async def _build_display(data: dict[str, Any], encoded: str) -> str:
 	else:
 		user_url = await FormatUtils.get_user_hyperlink(bot, {"id":data.get("user_id", 0)}, show_uid=False)
 
-	if batch_id:
-		return_text += f"🎫 <code>{board_code}</code>\n\n"
+	# TODO 关闭密文
+	# if batch_id:
+	# 	return_text += f"🎫 <code>{board_code}</code>\n\n"
 
 	return_text += f"<a href=\"https://b.oy/{encoded}\">👤</a> {user_url} | "
 

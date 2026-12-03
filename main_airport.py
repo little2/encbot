@@ -8093,7 +8093,7 @@ async def on_takeoff_fly(
 
 				return {
 					"ok": False,
-					"answer": {"text": "❌ 跑道未授权起飞，请先私信跑道机器人后，重新尝试", "show_alert": True, "cache_time": 0},
+					"answer": {"text": "❌ 跑道未授权起飞，请先私信跑道机器人后，再重新尝试", "show_alert": True, "cache_time": 0},
 				}
 			print(f"[TAKEOFF:7302] media delivery failed: {exc}", flush=True)
 			return {
@@ -8396,9 +8396,6 @@ async def on_encode_controls(callback: CallbackQuery) -> None:
 	if (callback.from_user and callback.from_user.id) != int(state.get("owner_user_id", 0)):
 		await callback.answer("只能由原发送者操作", show_alert=True)
 		return
-
-
-
 
 	try:
 		_, group, value = str(callback.data).split(":", 2)
@@ -8973,6 +8970,8 @@ async def _update_lobby_description() -> None:
 📡 目前正在运行的塔台机器人：
 @{bot_name}
 
+🛫 将「🎟 起飞码」传送给「塔台机器人」，即可起飞
+
 		'''
 		await _telegram_call_with_retry(
 			"update airport lobby description",
@@ -9142,7 +9141,7 @@ async def main() -> None:
 				BotCommand(command="donate", description="可用账号乐捐说明"),
 				# BotCommand(command="bonus", description="塔台发放 10 天时限"),
 				BotCommand(command="rule", description="查看飞行通行证规则"),
-				BotCommand(command="airport_access_request", description="请求进入机场或大厅"),
+				BotCommand(command="airport_access_request", description="请求进入机场大厅"),
 				BotCommand(command="invite", description="建立单人审核邀请"),
 			],
 			scope=BotCommandScopeAllPrivateChats(),

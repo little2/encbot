@@ -932,9 +932,8 @@ async def _build_display(data: dict[str, Any], encoded: str) -> str:
 	else:
 		user_url = await FormatUtils.get_user_hyperlink(bot, {"id":data.get("user_id", 0)}, show_uid=False)
 
-	# TODO 关闭密文
-	# if batch_id:
-	# 	return_text += f"🎫 <code>{board_code}</code>\n\n"
+	if batch_id:
+		return_text += f"🎫 <code>{board_code}</code>\n\n"
 
 	return_text += f"<a href=\"https://b.oy/{encoded}\">👤</a> {user_url} | "
 
@@ -2089,7 +2088,7 @@ async def _send_all_media_with_bot(
 					sending_bot_info = await sending_bot.get_me()
 					sending_bot_username = str(sending_bot_info.username or "")
 					print(f"[MEDIA_SEND:1616] sending bot info: {sending_bot_username}", flush=True)
-					raise RuntimeError(f"需要先启用跑道 @{sending_bot_username} (私信机器人)")
+					raise RuntimeError(f"需要先启用跑道 @{sending_bot_username} (私信机器人)，启用后再重新传送起飞码给我")
 
 				print(f"[MEDIA_SEND:1615] Sending Bot 傳送錯誤 : {exc}", flush=True)
 				if not _is_invalid_media_reference_error(exc):
@@ -2139,7 +2138,7 @@ async def _send_all_media_with_bot(
 		if not sent_messages and not any(item.get("_delivery_state") for item in skipped_items):
 			if "chat not found" in str(exc):
 				info = await sending_bot.get_me()
-				raise RuntimeError(f"需要先启用跑道 @{info.username} (私信机器人)") from exc
+				raise RuntimeError(f"需要先启用跑道 @{info.username} (私信机器人)，启用后再重新传送起飞码给我") from exc
 			raise
 		# Items are processed in order. Retain earlier acknowledgements on interruption.
 		completed = len(sent_messages) + len(skipped_items)
@@ -6633,7 +6632,7 @@ async def _reward_paid_invite_creator(context: AirportJoinContext) -> None:
 				"🎉 推荐成功\n\n"
 				f"你 ({inviter_user_id}) 建立的单人邀请已有一位旅客通过审核。\n"
 				f"受邀旅客：{invited_user_name}。\n"
-				"由于飞行通行证已达到 3 天上限，本次未再增加期限。"
+				"由于飞行通行证已达到上限，本次未再增加期限。"
 			)
 		await bot.send_message(chat_id=context.inviter_user_id, text=text)
 		if KEY_MAN_ID is not None:
@@ -8091,9 +8090,19 @@ async def on_takeoff_fly(
 			elif "Unauthorized" in str(exc):
 				print(f"[TAKEOFF:7297] media delivery failed: {exc}", flush=True)
 
+				notify_text = (
+					"📢 机场紧急广播\n\n"
+					"本跑道已炸毁（电报官方封禁），请等待重建。😭\n\n"
+					"每次封禁都意味着损失一个善心旅客捐献的账号。"
+					"曾捐献账号的旅客可获得专属「专机」，不受公共塔台停运影响。\n\n"
+					"机场诚盼各位旅客协助捐献账号，"
+					"有意者请联系 @ztTowerServiceBOT。\n\n"
+					"感谢支持，祝您起飞顺利！✈️"
+				)
+
 				return {
 					"ok": False,
-					"answer": {"text": "❌ 跑道未授权起飞，请先私信跑道机器人后，再重新尝试", "show_alert": True, "cache_time": 0},
+					"answer": {"text": notify_text, "show_alert": True, "cache_time": 0},
 				}
 			print(f"[TAKEOFF:7302] media delivery failed: {exc}", flush=True)
 			return {
@@ -8396,6 +8405,9 @@ async def on_encode_controls(callback: CallbackQuery) -> None:
 	if (callback.from_user and callback.from_user.id) != int(state.get("owner_user_id", 0)):
 		await callback.answer("只能由原发送者操作", show_alert=True)
 		return
+
+
+
 
 	try:
 		_, group, value = str(callback.data).split(":", 2)
@@ -8729,7 +8741,12 @@ async def extract_encode(
 			user_bot_token = str(user_info["bot_token"] or "").strip()
 		else:
 			## reader_user_index 是用戶id的尾數，再補成三位數, 例如 10 -> 010 , 2->002
-			runway_bot_name = f"ztrunway{(reader_user_id%10):03d}bot"			
+			runway_bot_name = f"ztrunway{(reader_user_id%10):03d}bot"	
+
+
+			# runway_bot_name = f"ztrunway000bot"	
+
+
 			_runway = SharedConfig.get("runway")
 			user_bot_token = str(_runway.get(runway_bot_name, {}).get("bot_token") or "").strip()
 			print(f"use runway bot token for reader_user_id={reader_user_id}, runway_bot_name={runway_bot_name}, user_bot_token={user_bot_token}")
@@ -8970,8 +8987,6 @@ async def _update_lobby_description() -> None:
 📡 目前正在运行的塔台机器人：
 @{bot_name}
 
-🛫 将「🎟 起飞码」传送给「塔台机器人」，即可起飞
-
 		'''
 		await _telegram_call_with_retry(
 			"update airport lobby description",
@@ -9141,7 +9156,7 @@ async def main() -> None:
 				BotCommand(command="donate", description="可用账号乐捐说明"),
 				# BotCommand(command="bonus", description="塔台发放 10 天时限"),
 				BotCommand(command="rule", description="查看飞行通行证规则"),
-				BotCommand(command="airport_access_request", description="请求进入机场大厅"),
+				BotCommand(command="airport_access_request", description="请求进入机场或大厅"),
 				BotCommand(command="invite", description="建立单人审核邀请"),
 			],
 			scope=BotCommandScopeAllPrivateChats(),

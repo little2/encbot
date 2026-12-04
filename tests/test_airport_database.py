@@ -358,7 +358,7 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
         return calls, message.reply.await_args.args[0]
 
     async def test_cleanup_checks_all_chats_before_deletion_despite_participant_errors(self):
-        for error_index in (None, 0, 1, 2, 'all'):
+        for error_index in (None, 0, 1, 2):
             with self.subTest(error_index=error_index):
                 results = [(False, 'PARTICIPANT_ID', True)
                            if error_index == 'all' or i == error_index else (True, '已移出', False)
@@ -368,6 +368,16 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 self.ns['_delete_inactive_user_data'].assert_awaited_once_with(1)
                 self.assertIsNone(await self.stores.users.get(1))
                 self.assertIn('成功：1 人', summary)
+
+    async def test_cleanup_keeps_record_when_no_chat_actually_removed_user(self):
+        for result in ((False, 'PARTICIPANT_ID', True), (True, '原本不在群内', False)):
+            with self.subTest(result=result):
+                calls, summary = await self.run_cleanup_with_results([result] * 3)
+                self.assertEqual(calls, ['飞机场', '航站大厅', '免税店'])
+                self.ns['_delete_inactive_user_data'].assert_not_awaited()
+                self.assertIsNotNone(await self.stores.users.get(1))
+                self.assertIn('成功：0 人', summary)
+                self.assertIn('跳过：1 人', summary)
 
     async def test_cleanup_keeps_record_if_any_chat_fails_and_still_checks_duty_free(self):
         for failure_index in range(3):
@@ -382,13 +392,13 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cleanup_allows_unconfigured_duty_free_after_checking_required_chats(self):
         calls, _ = await self.run_cleanup_with_results(
-            [(False, 'PARTICIPANT_ID', True), (True, '原本不在群内', False)], duty_free_id=0)
+            [(True, '已移出', False), (True, '原本不在群内', False)], duty_free_id=0)
         self.assertEqual(calls, ['飞机场', '航站大厅'])
         self.assertIsNone(await self.stores.users.get(1))
 
     async def test_cleanup_database_failure_retains_record_after_all_chats_checked(self):
         calls, summary = await self.run_cleanup_with_results(
-            [(False, 'PARTICIPANT_ID', True)] * 3, delete_error=RuntimeError('database offline'))
+            [(True, '已移出', False)] * 3, delete_error=RuntimeError('database offline'))
         self.assertEqual(calls, ['飞机场', '航站大厅', '免税店'])
         self.assertIsNotNone(await self.stores.users.get(1))
         self.assertIn('失败：1 人', summary)

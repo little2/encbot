@@ -4478,7 +4478,7 @@ async def cmd_unban(message: Message, command: CommandObject) -> None:
 	group_unban_error = await _unban_user(target_user_id)
 	if group_unban_error:
 		await message.reply(f"❌ 群组解除封禁失败：{group_unban_error}")
-		return
+		
 
 	await blacklist_store.unban(target_user_id)
 	await message.reply(
@@ -5141,6 +5141,16 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 				result.endswith("已移出")
 				for result in (airport_result, lobby_result, duty_free_result)
 			)
+			if not actually_removed:
+				skipped_user_ids.append(user_id)
+				await update_progress(
+					candidate_index,
+					user_id,
+					"未实际移出任何群组或频道，保留用户资料",
+					force=candidate_index == len(candidates),
+				)
+				continue
+
 			if actually_removed:
 				await update_progress(candidate_index - 1, user_id, "通知被清理用户")
 				try:

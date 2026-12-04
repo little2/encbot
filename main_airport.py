@@ -8740,15 +8740,17 @@ async def extract_encode(
 			print(f"use user bot token for reader_user_id={reader_user_id}, user_bot_token={user_bot_token}")
 			user_bot_token = str(user_info["bot_token"] or "").strip()
 		else:
-			## reader_user_index 是用戶id的尾數，再補成三位數, 例如 10 -> 010 , 2->002
-			runway_bot_name = f"ztrunway{(reader_user_id%10):03d}bot"	
-
-
-			# runway_bot_name = f"ztrunway000bot"	
-
-
-			_runway = SharedConfig.get("runway")
-			user_bot_token = str(_runway.get(runway_bot_name, {}).get("bot_token") or "").strip()
+			# 按用户 ID 尾数匹配 runway 名称中数字的尾数。
+			reader_user_suffix = str(reader_user_id % 10)
+			_runway = SharedConfig.get("runway") or {}
+			runway_bot_name = None
+			user_bot_token = ""
+			for bot_name, bot_config in _runway.items():
+				bot_digits = re.sub(r"\D", "", str(bot_name))
+				if bot_digits and bot_digits[-1] == reader_user_suffix:
+					runway_bot_name = bot_name
+					user_bot_token = str(bot_config.get("bot_token") or "").strip()
+					break
 			print(f"use runway bot token for reader_user_id={reader_user_id}, runway_bot_name={runway_bot_name}, user_bot_token={user_bot_token}")
 			
 		

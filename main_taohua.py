@@ -1177,26 +1177,26 @@ Sleep for 4.896050 seconds and try again... (tryings = 44809, bot id = 879276690
 		post_text = f"{post_text}\n{html.escape(tags_string)}"
 
 	# todo
-	alter = "新菊待采"
+	alter = "花匣未启春难料"
 	tags_string2 = tags_string
 	if "偷拍" in tags_string:
 		tags_string2=tags_string2.replace("偷拍","窥桃")
-		alter = "隔墙偷看桃花影，未敢惊春一瓣红。"
+		alter = "暗窥桃蕊初含露"
 	if "婴幼儿" in tags_string:
-		alter = "桃蕾初含三月雨，未经风暖已生春。"
+		alter = "小荷才露尖尖角"
 		tags_string2=tags_string2.replace("婴幼儿","新芽")
 	if "网路调教" in tags_string:
 		tags_string2=tags_string2.replace("网路调教","驯枝")
-		alter = "隔屏传令驯花枝，千里桃香听指挥。"
+		alter = "千里牵丝驭桃枝"
 	if "监视器" in tags_string:
 		tags_string2=tags_string2.replace("监视器","暗菊")
-		alter = "暗窗自有菊花眼，日夜窥春不语声。"
+		alter = "明镜常照菊中春"
 	if "享受被操" in tags_string:
 		tags_string2=tags_string2.replace("享受被操","承露")
-		alter = "甘为春泥承雨露，任凭桃枝入花深。"
+		alter = "甘承春雨润花心"
 	if "喊痛或哭" in tags_string:
 		tags_string2=tags_string2.replace("喊痛或哭","泣花")
-		alter = "菊畔风急花含泪，几声啼露诉春寒。"
+		alter = "梨花带雨泣春红"
 
 	mars_text = to_mars(html.escape(text, quote=True))
 	mars_url = f"https://peach.boy/{mars_text}"

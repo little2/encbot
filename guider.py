@@ -142,12 +142,12 @@ async def on_media(
         tower = "ztrunway2bot"
     else:
         upload_count = await batch_store.count_by_uploader(message.from_user.id)
-        tower = "ztfreejibot" if upload_count >= 50 else "zttatai5bot"
+        tower = "zttower14bot" if upload_count >= 50 else "zttatai5bot"
 
     # guider.py, table : server / chatgroup
     # 夜間機場 : zttower14bot 8842350008. ==> ztrunway2bot ( 9039040482 )
     # 日光機場頻道 : zttatai5bot 9096564398
-    # 黃金機場 : di5k31bot 8921915102 ==> ztfreejibot ( 8650133338 )
+    # 黃金機場 : di5k31bot 8921915102 ==> @zttower14bot ( 8842350008 )
 
     text = f'''
 📢 各位旅客请注意：

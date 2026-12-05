@@ -1,4 +1,4 @@
-aiogram==3.23.0
+aiogram==3.34.0
 pydantic==2.12.5
 asyncpg>=0.30,<1
 aiohttp-socks>=0.10,<0.11

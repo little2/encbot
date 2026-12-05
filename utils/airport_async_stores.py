@@ -968,6 +968,51 @@ async def _ensure_columns(conn, backend, table, columns):
 
 async def _initialize_airport_schema_on_connection(conn, backend):
     await conn.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id BIGINT PRIMARY KEY,
+            credit INTEGER NOT NULL DEFAULT 10 CHECK (credit >= 0),
+            group_id INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+    """)
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_users_group_id ON users (group_id)")
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS managed_bots (
+            bot_id BIGINT PRIMARY KEY,
+            user_id BIGINT DEFAULT NULL,
+            bot_token TEXT NOT NULL,
+            bot_username VARCHAR(64) NOT NULL,
+            bot_status VARCHAR(20) NOT NULL DEFAULT 'free'
+                CHECK (bot_status IN ('free', 'used', 'ban', 'frozen', 'miss', 'owner_missing')),
+            bot_category VARCHAR(30) DEFAULT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            bot_group_id INTEGER NOT NULL DEFAULT 0 CHECK (bot_group_id BETWEEN 0 AND 1000),
+            CONSTRAINT fk_managed_bots_user
+                FOREIGN KEY (user_id) REFERENCES users (user_id)
+                ON DELETE SET NULL ON UPDATE CASCADE
+        )
+    """)
+    # Rename the former bot grouping column without touching users.group_id.
+    if backend == "sqlite":
+        bot_columns = {row["name"] for row in await conn.fetch("PRAGMA table_info(managed_bots)")}
+    else:
+        bot_columns = {row["name"] for row in await conn.fetch("""
+            SELECT attname AS name FROM pg_attribute
+            WHERE attrelid = 'managed_bots'::regclass AND attnum > 0 AND NOT attisdropped
+        """)}
+    if "group_id" in bot_columns and "bot_group_id" not in bot_columns:
+        await conn.execute("ALTER TABLE managed_bots RENAME COLUMN group_id TO bot_group_id")
+    await _ensure_columns(conn, backend, "managed_bots", {
+        "bot_group_id": "INTEGER NOT NULL DEFAULT 0 CHECK (bot_group_id BETWEEN 0 AND 1000)",
+    })
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_managed_bots_user_id ON managed_bots (user_id)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_managed_bots_user_status ON managed_bots (user_id, bot_status)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_managed_bots_status ON managed_bots (bot_status)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_managed_bots_category ON managed_bots (bot_category)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_managed_bots_username ON managed_bots (bot_username)")
+    await conn.execute("""
             CREATE TABLE IF NOT EXISTS batch (
                 batch_id TEXT PRIMARY KEY, channel_chat_id BIGINT NOT NULL,
                 channel_message_id BIGINT NOT NULL, discussion_chat_id BIGINT,

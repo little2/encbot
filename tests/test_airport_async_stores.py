@@ -269,6 +269,88 @@ class SQLiteAirportStoreTests(AirportStoreContract, unittest.IsolatedAsyncioTest
         self.stores = await create_airport_stores(backend="sqlite", sqlite_path=self.path)
         self.addAsyncCleanup(self.stores.close)
 
+    async def test_startup_repairs_missing_bot_tables_and_indexes(self):
+        await self.stores.close()
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("INSERT INTO users (user_id, created_at, updated_at) VALUES (1, 1, 1)")
+            conn.execute("DROP TABLE managed_bots")
+            conn.execute("DROP INDEX idx_users_group_id")
+        async with await create_airport_stores(backend="sqlite", sqlite_path=self.path):
+            pass
+        # A second startup must preserve existing data and succeed without conflicts.
+        async with await create_airport_stores(backend="sqlite", sqlite_path=self.path):
+            pass
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("SELECT credit, group_id FROM users WHERE user_id=1").fetchone(), (10, 0))
+            for table, expected in (
+                ("users", {"idx_users_group_id"}),
+                ("managed_bots", {"idx_managed_bots_user_id", "idx_managed_bots_user_status",
+                                  "idx_managed_bots_status", "idx_managed_bots_category",
+                                  "idx_managed_bots_username"}),
+            ):
+                indexes = {row[1] for row in conn.execute(f"PRAGMA index_list({table})")}
+                self.assertTrue(expected <= indexes)
+
+    async def test_startup_adds_missing_managed_bot_group_id(self):
+        await self.stores.close()
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("ALTER TABLE managed_bots DROP COLUMN bot_group_id")
+            conn.execute("""INSERT INTO managed_bots
+                (bot_id, bot_token, bot_username, created_at, updated_at)
+                VALUES (2, 'test-token', 'test_bot', 1, 1)""")
+        async with await create_airport_stores(backend="sqlite", sqlite_path=self.path):
+            pass
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            self.assertEqual(conn.execute("SELECT bot_group_id FROM managed_bots").fetchone(), (0,))
+            conn.execute("UPDATE managed_bots SET bot_group_id=1000")
+        async with await create_airport_stores(backend="sqlite", sqlite_path=self.path):
+            pass
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("SELECT bot_group_id FROM managed_bots").fetchone(), (1000,))
+            for invalid in (-1, 1001, None):
+                with self.subTest(invalid=invalid), self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute("UPDATE managed_bots SET bot_group_id=?", (invalid,))
+
+    async def test_startup_renames_bot_group_without_changing_user_group(self):
+        await self.stores.close()
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("INSERT INTO users (user_id, group_id, created_at, updated_at) VALUES (1, 8, 1, 1)")
+            conn.execute("""INSERT INTO managed_bots
+                (bot_id, user_id, bot_token, bot_username, created_at, updated_at, bot_group_id)
+                VALUES (2, 1, 'test-token', 'test_bot', 1, 1, 42)""")
+            conn.execute("ALTER TABLE managed_bots RENAME COLUMN bot_group_id TO group_id")
+        for _ in range(2):
+            async with await create_airport_stores(backend="sqlite", sqlite_path=self.path):
+                pass
+        with closing(sqlite3.connect(self.path)) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(managed_bots)")}
+            self.assertNotIn("group_id", columns)
+            self.assertEqual(conn.execute("SELECT bot_group_id FROM managed_bots").fetchone(), (42,))
+            self.assertEqual(conn.execute("SELECT group_id FROM users").fetchone(), (8,))
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("UPDATE managed_bots SET bot_group_id=1001")
+
+    async def test_managed_bot_schema_defaults_checks_and_foreign_key(self):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("INSERT INTO users (user_id, created_at, updated_at) VALUES (1, 1, 1)")
+            conn.execute("""INSERT INTO managed_bots
+                (bot_id, user_id, bot_token, bot_username, created_at, updated_at)
+                VALUES (2, 1, 'test-token', 'test_bot', 1, 1)""")
+            self.assertEqual(conn.execute("SELECT bot_status, bot_category FROM managed_bots").fetchone(), ('free', None))
+            self.assertEqual(conn.execute("SELECT bot_group_id FROM managed_bots").fetchone(), (0,))
+            for invalid in (-1, 1001, None):
+                with self.subTest(invalid=invalid), self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute("UPDATE managed_bots SET bot_group_id=?", (invalid,))
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("UPDATE users SET credit=-1")
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("UPDATE managed_bots SET bot_status='invalid'")
+            conn.execute("UPDATE users SET user_id=3 WHERE user_id=1")
+            self.assertEqual(conn.execute("SELECT user_id FROM managed_bots").fetchone(), (3,))
+            conn.execute("DELETE FROM users WHERE user_id=3")
+            self.assertEqual(conn.execute("SELECT user_id FROM managed_bots").fetchone(), (None,))
+
     async def test_confirmed_backup_survives_restart_and_expired_lease(self):
         store = self.stores.received_media
         await store.claim_batch([media("a", 12)], 7, "batch", backup_route=(33, 44))

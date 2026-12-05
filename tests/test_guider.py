@@ -1,5 +1,6 @@
 import unittest
 import tempfile
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,7 +9,7 @@ from aiogram import Bot
 from aiogram.types import Update
 
 from shared_config import SharedConfig
-from utils.airport_async_stores import batch_store_from_pool
+from utils.airport_async_stores import batch_store_from_pool, create_airport_stores
 from utils.async_stores import blacklist_store_from_pool, create_stores
 
 with patch.object(SharedConfig, "load"):
@@ -21,6 +22,15 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
         self.blacklist = SimpleNamespace(is_blocked=AsyncMock(return_value=False))
         self.batches = SimpleNamespace(count_by_uploader=AsyncMock(return_value=7))
         self.database = SimpleNamespace(fetchval=AsyncMock(return_value=False))
+        async def fetchval(sql, *params):
+            if 'SELECT group_id FROM users' in sql:
+                return None
+            if 'INSERT INTO users' in sql:
+                return params[1]
+            if 'SELECT bot_username' in sql:
+                return {101: 'zttatai5bot', 104: 'zttower14bot', 109: 'ztrunway2bot'}[params[0]]
+            return False
+        self.database.fetchval.side_effect = fetchval
         self.request = AsyncMock(return_value=True)
         self.request_patch = patch.object(self.bot.session, "make_request", self.request)
         self.request_patch.start()
@@ -44,6 +54,47 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
             self.bot, update, blacklist_store=self.blacklist, batch_store=self.batches,
             database_pool=self.database,
         )
+
+    async def test_newbot_existing_used_bot_stops_setup(self):
+        self.database.fetchval.side_effect = None
+        self.database.fetchval.return_value = True
+        await self.feed_message({"text": "/newbot"})
+        self.database.fetchval.assert_awaited_once_with(
+            "SELECT EXISTS(SELECT 1 FROM managed_bots WHERE user_id = $1 AND bot_status = 'used')",
+            456,
+        )
+        self.assertEqual(self.request.await_count, 1)
+        self.assertEqual(self.request.await_args.args[1].text, "你已有专属机器人")
+        self.assertIsNone(self.request.await_args.args[1].reply_markup)
+
+    async def test_newbot_without_used_bot_shows_setup_keyboard(self):
+        with patch.object(Bot, 'get_me', new=AsyncMock(return_value=SimpleNamespace(can_manage_bots=True))):
+            await self.feed_message({"text": "/newbot"})
+        self.database.fetchval.assert_awaited_once()
+        reply = self.request.await_args.args[1]
+        self.assertIsNotNone(reply.reply_markup.keyboard[0][0].request_managed_bot)
+
+    async def test_start_newbot_uses_newbot_handler(self):
+        self.database.fetchval.side_effect = None
+        self.database.fetchval.return_value = True
+        await self.feed_message({"text": "/start newbot"})
+        self.database.fetchval.assert_awaited_once_with(
+            "SELECT EXISTS(SELECT 1 FROM managed_bots WHERE user_id = $1 AND bot_status = 'used')",
+            456,
+        )
+        self.assertEqual(self.request.await_args.args[1].text, "你已有专属机器人")
+
+    async def test_start_with_other_argument_does_not_start_newbot(self):
+        for text in ("/start", "/start other"):
+            with self.subTest(text=text):
+                await self.feed_message({"text": text})
+        self.database.fetchval.assert_not_awaited()
+
+    async def test_newbot_blocked_user_does_not_query_managed_bots(self):
+        self.blacklist.is_blocked.return_value = True
+        await self.feed_message({"text": "/newbot"})
+        self.database.fetchval.assert_not_awaited()
+        self.request.assert_not_awaited()
 
     async def test_service_command_replies_with_service_station(self):
         for text in ("/service", "/service 连络地勤大叔"):
@@ -130,16 +181,15 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
         self.database.fetchval.assert_not_awaited()
         self.request.assert_not_awaited()
 
-    async def test_known_user_uses_tower7_without_counting_uploads(self):
-        self.database.fetchval.return_value = True
+    async def test_known_user_uses_group_109_without_counting_uploads(self):
+        self.database.fetchval.side_effect = [None, True, 109, 'group109bot']
         await self.feed_message({
             "photo": [{"file_id": "id", "file_unique_id": "unique", "width": 1, "height": 1}],
         })
-        self.assertIn("@di5k31bot", self.request.await_args.args[1].text)
+        self.assertIn("@group109bot", self.request.await_args.args[1].text)
         self.batches.count_by_uploader.assert_not_awaited()
-        self.database.fetchval.assert_awaited_once_with(
-            "SELECT EXISTS(SELECT 1 FROM user_info WHERE user_id = $1)", 456,
-        )
+        self.assertEqual(self.database.fetchval.await_args_list[1].args,
+                         ("SELECT EXISTS(SELECT 1 FROM user_info WHERE user_id = $1)", 456))
 
     async def test_unknown_user_upload_threshold(self):
         for count, tower in ((49, "zttatai5bot"), (50, "zttower14bot"), (51, "zttower14bot")):
@@ -227,6 +277,80 @@ class GuiderStartupTests(unittest.IsolatedAsyncioTestCase):
             self.assertRaisesRegex(RuntimeError, "DATABASE_URL"),
         ):
             await guider.main()
+
+
+class ManagedBotPersistenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_media_assigns_groups_and_selects_oldest_used_bot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'routing.sqlite3'
+            async with await create_airport_stores(backend='sqlite', sqlite_path=path):
+                pass
+            conn = sqlite3.connect(path)
+            self.addCleanup(conn.close)
+            conn.execute('INSERT INTO user_info (user_id) VALUES (1)')
+            conn.execute('INSERT INTO users VALUES (4, 7, 104, 1, 1)')
+            conn.execute('INSERT INTO users VALUES (5, 8, 0, 1, 1)')
+            for group in (101, 104, 109):
+                for offset, status, created in ((0, 'free', 1), (1, 'used', 3), (2, 'used', 2)):
+                    conn.execute('''INSERT INTO managed_bots
+                        (bot_id, bot_token, bot_username, bot_status, bot_group_id, created_at, updated_at)
+                        VALUES (?, 'test', ?, ?, ?, ?, 1)''',
+                        (group * 10 + offset, f'group{group}bot{offset}', status, group, created))
+
+            async def fetchval(sql, *params):
+                row = conn.execute(sql, {str(i): v for i, v in enumerate(params, 1)}).fetchone()
+                return row[0] if row else None
+
+            pool = SimpleNamespace(fetchval=fetchval)
+            blacklist = SimpleNamespace(is_blocked=AsyncMock(return_value=False))
+            batches = SimpleNamespace(count_by_uploader=AsyncMock())
+            for user_id, count, group in ((1, 0, 109), (2, 50, 104), (3, 49, 101), (4, 0, 104), (5, 1, 101)):
+                with self.subTest(user_id=user_id):
+                    batches.count_by_uploader.reset_mock()
+                    batches.count_by_uploader.return_value = count
+                    message = SimpleNamespace(from_user=SimpleNamespace(id=user_id), reply=AsyncMock())
+                    await guider.on_media(message, blacklist, batches, pool)
+                    self.assertIn(f'@group{group}bot2', message.reply.await_args.args[0])
+                    self.assertEqual(conn.execute('SELECT group_id FROM users WHERE user_id=?', (user_id,)).fetchone(), (group,))
+                    if user_id in (1, 4):
+                        batches.count_by_uploader.assert_not_awaited()
+            self.assertEqual(conn.execute('SELECT credit, created_at FROM users WHERE user_id=5').fetchone(), (8, 1))
+            conn.execute('DELETE FROM managed_bots')
+            await guider.on_media(message, blacklist, batches, pool)
+            self.assertEqual(message.reply.await_args.args[0], '塔台暂不可用，请向群里反馈')
+
+    async def test_insert_and_update_preserves_credit_group_and_created_at(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'test.sqlite3'
+            async with await create_airport_stores(backend='sqlite', sqlite_path=path):
+                pass
+            conn = sqlite3.connect(path)
+            self.addCleanup(conn.close)
+            conn.execute('PRAGMA foreign_keys=ON')
+            adapter = MagicMock()
+            adapter.execute = AsyncMock(side_effect=lambda sql, *params: conn.execute(
+                sql, {str(i): value for i, value in enumerate(params, start=1)}))
+            pool = MagicMock()
+            pool.acquire.return_value.__aenter__.return_value = adapter
+            with patch.object(guider.time, 'time', return_value=100):
+                await guider.save_managed_bot(pool, owner_id=1, bot_id=2, token='first', username='first_bot')
+            self.assertEqual(conn.execute('SELECT * FROM users').fetchone(), (1, 10, 0, 100, 100))
+            self.assertEqual(conn.execute('SELECT * FROM managed_bots').fetchone(),
+                             (2, 1, 'first', 'first_bot', 'used', 'runway', 100, 100, 1))
+            conn.execute('UPDATE users SET credit=7, group_id=9')
+            with patch.object(guider.time, 'time', return_value=200):
+                await guider.save_managed_bot(pool, owner_id=1, bot_id=2, token='second', username='renamed_bot')
+            self.assertEqual(conn.execute('SELECT * FROM users').fetchone(), (1, 7, 9, 100, 200))
+            self.assertEqual(conn.execute('SELECT * FROM managed_bots').fetchone(),
+                             (2, 1, 'second', 'renamed_bot', 'used', 'runway', 100, 200, 1))
+            with patch.object(guider.time, 'time', return_value=300):
+                await guider.save_managed_bot(pool, owner_id=3, bot_id=2, token='third', username='renamed_bot')
+            self.assertEqual(conn.execute('SELECT user_id, created_at, updated_at, bot_group_id FROM managed_bots').fetchone(), (3, 100, 300, 3))
+            with patch.object(guider.time, 'time', return_value=400):
+                await guider.save_managed_bot(pool, owner_id=120, bot_id=2, token='fourth', username='renamed_bot')
+            self.assertEqual(conn.execute('SELECT bot_group_id FROM managed_bots').fetchone(), (0,))
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM managed_bots').fetchone(), (1,))
+            self.assertEqual(adapter.transaction.call_count, 4)
 
 
 class BorrowedBlacklistStoreTests(unittest.IsolatedAsyncioTestCase):

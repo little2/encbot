@@ -8101,19 +8101,14 @@ async def on_takeoff_fly(
 			elif "Unauthorized" in str(exc):
 				print(f"[TAKEOFF:7297] media delivery failed: {exc}", flush=True)
 
-				notify_text = (
-					"📢 机场紧急广播\n\n"
-					"本跑道已炸毁（电报官方封禁），请等待重建。😭\n\n"
-					"每次封禁都意味着损失一个善心旅客捐献的账号。"
-					"曾捐献账号的旅客可获得专属「专机」，不受公共塔台停运影响。\n\n"
-					"机场诚盼各位旅客协助捐献账号，"
-					"有意者请联系 @ztTowerServiceBOT。\n\n"
-					"感谢支持，祝您起飞顺利！✈️"
+				answer_text = (
+					"❌ 跑道已炸毁（电报官方封禁）\n\n请重新设置。😭\n\n"
+					"https://t.me/jczlp2bot?start=newbot"
 				)
 
 				return {
 					"ok": False,
-					"answer": {"text": notify_text, "show_alert": True, "cache_time": 0},
+					"answer": {"text": answer_text, "show_alert": True, "cache_time": 0},
 				}
 			print(f"[TAKEOFF:7302] media delivery failed: {exc}", flush=True)
 			return {
@@ -8129,6 +8124,11 @@ async def on_takeoff_fly(
 				answer_text = f"❌ 此 token 已过期\n已过期: {overdue_text}"
 			elif reason == "flash_used":
 				answer_text = "❌ 此闪读密文仅可读取一次"
+			elif reason == "no_available_tower":
+				answer_text = (
+					"❌ 跑道已炸毁（电报官方封禁）\n\n请重新设置。😭\n\n"
+					"https://t.me/jczlp2bot?start=newbot"
+				)
 			else:
 				answer_text = "❌ 无法解析此 token"
 			return {
@@ -8682,6 +8682,47 @@ async def on_encode_controls(callback: CallbackQuery) -> None:
 		await callback.answer(f"更新失败: {exc}", show_alert=True)
 
 
+async def _select_tower_bot_token(user_id: int) -> str:
+	async with database_stores._database.transaction() as conn:
+		user = await conn.fetchrow("SELECT group_id FROM users WHERE user_id = $1", user_id)
+	group_id = user["group_id"] if user else None
+	if group_id is None or group_id == 0:
+		# 上传计数会使用同一个数据库，须在前面的事务结束后查询。
+		upload_count = await batch_store.count_by_uploader(user_id)
+		group_id = 104 if upload_count >= 50 else 101
+		now_timestamp = int(app_now().timestamp())
+		async with database_stores._database.transaction(write=True) as conn:
+			user = await conn.fetchrow("""
+				INSERT INTO users (user_id, group_id, created_at, updated_at)
+				VALUES ($1, $2, $3, $3)
+				ON CONFLICT (user_id) DO UPDATE SET
+					group_id = CASE WHEN users.group_id IS NULL OR users.group_id = 0
+						THEN EXCLUDED.group_id ELSE users.group_id END,
+					updated_at = EXCLUDED.updated_at
+				RETURNING group_id
+			""", user_id, group_id, now_timestamp)
+			group_id = user["group_id"]
+
+	print(f"group_id={group_id} id={user_id % 10}",flush=True)
+	async with database_stores._database.transaction() as conn:
+		if group_id == 109:
+			selected_bot = await conn.fetchrow("""
+				SELECT bot_token FROM managed_bots
+				WHERE bot_category = 'vip_runway' AND bot_status = 'used'
+				ORDER BY created_at ASC, bot_id ASC LIMIT 1
+			""")
+			
+		elif group_id in (101, 104):
+			selected_bot = await conn.fetchrow("""
+				SELECT bot_token FROM managed_bots
+				WHERE bot_group_id = $1 AND bot_category = 'runway' AND bot_status = 'used'
+				ORDER BY created_at ASC, bot_id ASC LIMIT 1
+			""", user_id % 10)
+		else:
+			return ""
+	return str(selected_bot["bot_token"] or "").strip() if selected_bot else ""
+
+
 async def extract_encode(
 	parse_text: str,
 	message: Message,
@@ -8739,32 +8780,16 @@ async def extract_encode(
 		USED_FLASH_NONCES[flash_key] = expires_at
 		marked_flash_key = flash_key
 
+	user_bot_token = ""
 	# print(f"extract_encode: token={token}, data={data}, receiver_id={receiver_id}, flash_seconds={flash_seconds}, marked_flash_key={marked_flash_key}", flush=True)
 	try:
-		async with database_stores._database.transaction() as conn:
-			user_info = await conn.fetchrow(
-				"SELECT bot_token FROM user_info WHERE user_id = $1",
-				reader_user_id,
-			)
-		user_bot_token = None
-		if user_info:
-			print(f"use user bot token for reader_user_id={reader_user_id}, user_bot_token={user_bot_token}")
-			user_bot_token = str(user_info["bot_token"] or "").strip()
-		else:
-			# 按用户 ID 尾数匹配 runway 名称中数字的尾数。
-			reader_user_suffix = str(reader_user_id % 10)
-			_runway = SharedConfig.get("runway") or {}
-			runway_bot_name = None
-			user_bot_token = ""
-			for bot_name, bot_config in _runway.items():
-				bot_digits = re.sub(r"\D", "", str(bot_name))
-				if bot_digits and bot_digits[-1] == reader_user_suffix:
-					runway_bot_name = bot_name
-					user_bot_token = str(bot_config.get("bot_token") or "").strip()
-					break
-			print(f"use runway bot token for reader_user_id={reader_user_id}, runway_bot_name={runway_bot_name}, user_bot_token={user_bot_token}")
+		user_bot_token = await _select_tower_bot_token(reader_user_id)
+		if not user_bot_token:
+			if marked_flash_key:
+				USED_FLASH_NONCES.pop(marked_flash_key, None)
 			
-		
+			return {"ok": False, "reason": "no_available_tower"}
+
 		delivery_data["_request_id"] = secrets.token_urlsafe(18)
 		delivery_data["_deadline"] = 253402214400 if is_admin else int(valid_until_dt.timestamp())
 		
@@ -8783,6 +8808,13 @@ async def extract_encode(
 		print(f"[TAKEOFF:7947] media delivery failed: {exc}", flush=True)
 		if marked_flash_key:
 			USED_FLASH_NONCES.pop(marked_flash_key, None)
+		if "unauthorized" in str(exc).lower() and user_bot_token:
+			async with database_stores._database.transaction(write=True) as conn:
+				await conn.execute("""
+					UPDATE managed_bots SET bot_status = 'ban', updated_at = $1
+					WHERE bot_token = $2
+				""", int(app_now().timestamp()), user_bot_token)
+			return {"ok": False, "reason": "no_available_tower"}
 		raise
 
 	if flash_seconds > 0:

@@ -236,3 +236,4 @@ encbot.code-workspace
 /.local/postgresql/
 
 /.env.normal
+.DS_Store

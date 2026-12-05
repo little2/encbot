@@ -7,7 +7,8 @@ WEBHOOK_HOST 为公网 HTTPS 来源地址，WEBHOOK_PATH 只能包含字母、�
 下划线、连字符和斜线。PORT 默认 8080，监听地址 GUIDER_WEBHOOK_HOST
 默认 0.0.0.0；GET / 可用于 Render 健康检查。
 黑名单及上传批次存储通过 aiogram 的依赖注入提供给消息处理函数。
-消息会查询已有的 user_blacklist 表，媒体消息还会查询 user_info、batch 表；不创建表或保存消息。
+消息会查询已有的 user_blacklist 表，媒体消息还会查询 user_info、batch 表。
+建立跑道机器人时新增或更新 users、managed_bots；资料表由 main_airport.py 启动时建立。
 """
 
 import asyncio
@@ -16,12 +17,24 @@ import os
 from pathlib import Path
 import re
 import signal
+import secrets
+import time
 
+from aiogram.exceptions import TelegramForbiddenError
 import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, Message
+from aiogram.types import (
+    BotCommand, BotCommandScopeAllPrivateChats, Message,
+    KeyboardButton, KeyboardButtonRequestManagedBot, ReplyKeyboardMarkup,
+    InlineKeyboardButton, InlineKeyboardMarkup,
+)
+from aiogram.types import (
+    FSInputFile,
+    InputProfilePhotoStatic,
+)
+
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from dotenv import load_dotenv
 from yarl import URL
@@ -134,20 +147,53 @@ async def on_media(
     if await blacklist_store.is_blocked(message.from_user.id):
         return
 
-    known_user = await database_pool.fetchval(
-        "SELECT EXISTS(SELECT 1 FROM user_info WHERE user_id = $1)",
-        message.from_user.id,
+    user_id = message.from_user.id
+    group_id = await database_pool.fetchval(
+        "SELECT group_id FROM users WHERE user_id = $1", user_id,
     )
-    if known_user:
-        tower = "ztrunway2bot"
-    else:
-        upload_count = await batch_store.count_by_uploader(message.from_user.id)
-        tower = "zttower14bot" if upload_count >= 50 else "zttatai5bot"
+    # 0 是尚未分组的默认值，也需要补齐分组。
+    if group_id is None or group_id == 0:
+        upload_count = await batch_store.count_by_uploader(user_id)
+        group_id = 104 if upload_count >= 50 else 101
+        now = int(time.time())
+        group_id = await database_pool.fetchval("""
+            INSERT INTO users (user_id, group_id, created_at, updated_at)
+            VALUES ($1, $2, $3, $3)
+            ON CONFLICT (user_id) DO UPDATE SET
+                group_id = CASE WHEN users.group_id IS NULL OR users.group_id = 0
+                    THEN EXCLUDED.group_id ELSE users.group_id END,
+                updated_at = EXCLUDED.updated_at
+            RETURNING group_id
+        """, user_id, group_id, now)
+
+    tower = await database_pool.fetchval("""
+        SELECT bot_username FROM managed_bots
+        WHERE bot_group_id = $1 AND bot_status = 'used'
+        ORDER BY created_at ASC, bot_id ASC
+        LIMIT 1
+    """, group_id)
+    if not tower:
+
+        notify_text = (
+            "📢 机场广播\n\n"
+            "塔台已炸毁（电报官方封禁），请等待善心人捐号后重建。😭\n\n"
+            "每次封禁都意味着损失一个善心旅客捐献的账号。"
+            "曾捐献账号的旅客可获得专属「专机」，不受公共塔台停运影响。\n\n"
+            "诚盼各位旅客协助捐献账号协助重建塔台，"
+            "有意者请联系 @ztTowerServiceBOT。"
+           
+        )
+        await message.reply(notify_text)
+
+
+    
+        return
 
     # guider.py, table : server / chatgroup
-    # 夜間機場 : zttower14bot 8842350008. ==> ztrunway2bot ( 9039040482 )
-    # 日光機場頻道 : zttatai5bot 9096564398
-    # 黃金機場 : di5k31bot 8921915102 ==> @zttower14bot ( 8842350008 )
+
+    # 101.日光機場頻道 : zttatai5bot 9096564398
+    # 104.黃金機場 : di5k31bot 8921915102 ==> @zttower14bot ( 8842350008 ) ==> zttatai325bot ( 9047534558 )
+    # 109.夜間機場 : zttower14bot 8842350008. ==> ztrunway2bot ( 9039040482 ) ==> luzai30303bot ( 8803459056 )
 
     text = f'''
 📢 各位旅客请注意：
@@ -170,6 +216,174 @@ async def on_service(message: Message, blacklist_store: BlacklistStore) -> None:
     if await blacklist_store.is_blocked(message.from_user.id):
         return
     await message.reply("服务站: @ztTowerServiceBOT")
+
+
+
+@dp.message(Command("newbot"), F.chat.type == "private")
+@dp.message(Command("start", magic=F.args == "newbot"), F.chat.type == "private")
+async def on_newbot(
+    message: Message, bot: Bot, blacklist_store: BlacklistStore,
+    database_pool: asyncpg.Pool,
+) -> None:
+    if not message.from_user:
+        return
+    if await blacklist_store.is_blocked(message.from_user.id):
+        return
+
+    has_used_bot = await database_pool.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM managed_bots WHERE user_id = $1 AND bot_status = 'used')",
+        message.from_user.id,
+    )
+    if has_used_bot:
+        await message.reply("你已有专属机器人")
+        return
+
+    if not (await bot.get_me()).can_manage_bots:
+        await message.reply("机器人建立服务暂未开启，请联系服务站。")
+        await bot.set_my_settings(
+            can_manage_bots=True
+        )
+        return
+
+    # 取一个五位数的随机数，再加上用户的末一码，组成六位数的数字
+    bot_number = secrets.randbelow(100000) * 10 + message.from_user.id % 10
+
+    keyboard = ReplyKeyboardMarkup(
+        keyboard=[[
+            KeyboardButton(
+                text="🤖 设置跑道机器人",
+                request_managed_bot=KeyboardButtonRequestManagedBot(
+                    request_id=secrets.randbelow(2**31 - 1) + 1,
+                    suggested_name="跑道",
+                    suggested_username=f"ztrunway{bot_number}Bot",
+                ),
+            )
+        ]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+
+    reply_text = (
+        "🤖 请点击下方按钮，按照 Telegram 的提示设置跑道机器人。\n\n"
+        "设置时可以直接使用默认选项，只需点击「创建（Create）」即可。\n\n"
+        "完成后，我会发送跑道启用链接给你！"
+    )
+
+    await message.reply(
+        reply_text,
+        reply_markup=keyboard,
+    )
+
+
+
+async def save_managed_bot(
+    database_pool: asyncpg.Pool, *, owner_id: int, bot_id: int,
+    token: str, username: str,
+) -> None:
+    now = int(time.time())
+    async with database_pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("""
+                INSERT INTO users (user_id, created_at, updated_at)
+                VALUES ($1, $2, $2)
+                ON CONFLICT (user_id) DO UPDATE SET updated_at = EXCLUDED.updated_at
+            """, owner_id, now)
+            await conn.execute("""
+                INSERT INTO managed_bots (
+                    bot_id, user_id, bot_token, bot_username, bot_status,
+                    bot_category, created_at, updated_at, bot_group_id
+                ) VALUES ($1, $2, $3, $4, 'used', 'runway', $5, $5, $6)
+                ON CONFLICT (bot_id) DO UPDATE SET
+                    user_id = EXCLUDED.user_id,
+                    bot_token = EXCLUDED.bot_token,
+                    bot_username = EXCLUDED.bot_username,
+                    bot_status = EXCLUDED.bot_status,
+                    bot_category = EXCLUDED.bot_category,
+                    bot_group_id = EXCLUDED.bot_group_id,
+                    updated_at = EXCLUDED.updated_at
+            """, bot_id, owner_id, token, username, now, owner_id % 10)
+
+
+@dp.message(F.managed_bot_created, F.chat.type == "private")
+async def on_managed_bot_created(
+    message: Message, bot: Bot, blacklist_store: BlacklistStore,
+    database_pool: asyncpg.Pool,
+) -> None:
+    # 只处理建立按钮生成的服务消息，Token/所有者更新不会触发启用通知。
+    if not message.from_user or not message.managed_bot_created:
+        return
+    if message.from_user.id != message.chat.id:
+        return
+    owner_id = message.from_user.id
+    if await blacklist_store.is_blocked(owner_id):
+        return
+
+    bot_id = message.managed_bot_created.bot_user.id
+    token = await bot.get_managed_bot_token(user_id=bot_id)
+    async with Bot(token=token) as child_bot:
+        me = await child_bot.get_me()
+
+
+
+        description = (
+            "这是机场的跑道机器人。当您通过塔台申请起飞时，塔台会指派您的「班机」到这里起飞。\n\n"
+            "请注意：本机器人仅负责班机起飞，不会回应其他指令或请求。"
+        )
+
+        # 设置长描述
+        await child_bot.set_my_description(
+            description=description
+        )
+
+        # 设置个人简介
+        await child_bot.set_my_short_description(
+            short_description=description
+        )
+
+        await child_bot.set_my_name(
+            name="跑道"
+        )
+
+        await child_bot.set_my_profile_photo(
+            photo=InputProfilePhotoStatic(
+                photo=FSInputFile("runway_avatar.jpg")
+            )
+        )
+
+
+
+    if me.id != bot_id or not me.username:
+        logging.warning("Managed Bot 身份验证失败：bot_id=%s", bot_id)
+        return
+
+    await save_managed_bot(
+        database_pool, owner_id=owner_id, bot_id=bot_id,
+        token=token, username=me.username,
+    )
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="🚀 启用我的机器人",
+            url=f"https://t.me/{me.username}?start=activate",
+        )
+    ]])
+
+    try:
+        await bot.send_message(
+            chat_id=owner_id,
+            text=(
+                "✅ 你的跑道机器人已准备好！\n\n"
+                f"🤖 名称：{me.first_name}\n"
+                f"👤 用户名：@{me.username}\n"
+                f"🆔 Bot ID：{bot_id}\n\n"
+                "请点击下方按钮设置你的专属跑道，设置完成后，在你的机器人内点击「开始 / START」。"
+                "完成后，它就可以向你发送消息。\n"
+                "机器人不会自动回复，无需在其中等待回应。"
+            ),
+            reply_markup=keyboard,
+        )
+    except TelegramForbiddenError:
+        logging.warning("申请人无法接收启用通知：bot_id=%s", bot_id)
 
 
 @dp.message(F.text)
@@ -205,6 +419,7 @@ async def main() -> None:
 			[
 				BotCommand(command="start", description="开始"),
 				BotCommand(command="service", description="连络地勤大叔"),
+				BotCommand(command="newbot", description="建立专属机器人"),
 			],
 			scope=BotCommandScopeAllPrivateChats(),
 		)

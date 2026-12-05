@@ -932,8 +932,9 @@ async def _build_display(data: dict[str, Any], encoded: str) -> str:
 	else:
 		user_url = await FormatUtils.get_user_hyperlink(bot, {"id":data.get("user_id", 0)}, show_uid=False)
 
-	if batch_id:
-		return_text += f"🎫 <code>{board_code}</code>\n\n"
+	# TODO
+	# if batch_id:
+	# 	return_text += f"🎫 <code>{board_code}</code>\n\n"
 
 	return_text += f"<a href=\"https://b.oy/{encoded}\">👤</a> {user_url} | "
 
@@ -8998,6 +8999,8 @@ async def _update_lobby_description() -> None:
 
 📡 目前正在运行的塔台机器人：
 @{bot_name}
+
+🛫 将「🎟 起飞码」传送给塔台，即可起飞
 
 		'''
 		await _telegram_call_with_retry(

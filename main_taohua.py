@@ -2236,8 +2236,13 @@ async def on_preview_link(callback: CallbackQuery) -> None:
 
 		remaining_text, remaining_view_count = FormatUtils.minutes_to_day_hour(remaining_minutes)
 
-		cover_text = callback.message.text or callback.message.caption
+		if mars_text:
+			cover_text = from_mars(mars_text)
+		else:
+			cover_text = callback.message.text or callback.message.caption
+			
 		cover_text = f'{cover_text} <a href="{url}">ㅤ</a>'
+
 		# cover_text = f'{from_mars(mars_text)} <a href="{url}">ㅤ</a>'
 
 		

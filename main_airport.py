@@ -3968,6 +3968,7 @@ async def cmd_hot(message: Message) -> None:
 
 @dp.message(F.chat.type == "private", Command("donate"))
 async def cmd_donate(message: Message) -> None:
+	return
 	text = (
 		"<b>可用账号乐捐说明</b>\n\n"
 		"由于「镇泰机场」的运行方式较为特殊，相关账号存在较高的限制、冻结或封禁风险，因此对于「Telegram 可用账号」有持续需求。\n\n"
@@ -9276,7 +9277,7 @@ async def main() -> None:
 				# BotCommand(command="about", description="关于我"),
 				BotCommand(command="me", description="查询飞行通行证"),
 				# BotCommand(command="hotbar", description="查看七天热门资源"),
-				BotCommand(command="donate", description="可用账号乐捐说明"),
+				# BotCommand(command="donate", description="可用账号乐捐说明"),
 				# BotCommand(command="bonus", description="塔台发放 10 天时限"),
 				BotCommand(command="rule", description="查看飞行通行证规则"),
 				BotCommand(command="airport_access_request", description="请求进入机场或大厅"),

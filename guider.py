@@ -20,7 +20,7 @@ import signal
 import secrets
 import time
 
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -139,13 +139,17 @@ async def run_webhook(
 @dp.message(F.photo | F.video | F.document | F.audio | F.voice | F.animation | F.sticker | F.video_note)
 async def on_media(
     message: Message, blacklist_store: BlacklistStore, batch_store: BatchStore,
-    database_pool: asyncpg.Pool,
+    database_pool: asyncpg.Pool, bot: Bot,
 ) -> None:
     if not message.from_user:
         logging.warning("文字消息没有发送者，无法检查黑名单")
         return
     if await blacklist_store.is_blocked(message.from_user.id):
         return
+
+    if not await require_channel_subscription(message, bot, retry_instruction="关注后请重新发送媒体。"):
+        return
+
 
     user_id = message.from_user.id
     group_id = await database_pool.fetchval(
@@ -219,6 +223,32 @@ async def on_service(message: Message, blacklist_store: BlacklistStore) -> None:
 
 
 
+async def require_channel_subscription(
+    message: Message, bot: Bot, *, retry_instruction: str = "关注后请重新发送 /newbot。",
+) -> bool:
+    if not message.from_user:
+        return False
+    try:
+        member = await bot.get_chat_member(
+            chat_id=-1004416276422, user_id=message.from_user.id,
+        )
+    except TelegramAPIError as exc:
+        logging.warning("频道关注检查失败：%s", type(exc).__name__)
+        await message.reply("暂时无法检查频道关注状态，请稍后再试或联系服务站。")
+        return False
+    if member.status in {"member", "administrator", "creator"} or (
+        member.status == "restricted" and member.is_member
+    ):
+        return True
+    await message.reply(
+        f"请先关注频道，再使用本服务。{retry_instruction}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="📢 关注频道", url="https://t.me/+OIGMLJeWcpg4Mjll"),
+        ]]),
+    )
+    return False
+
+
 @dp.message(Command("newbot"), F.chat.type == "private")
 @dp.message(Command("start", magic=F.args == "newbot"), F.chat.type == "private")
 async def on_newbot(
@@ -229,6 +259,7 @@ async def on_newbot(
         return
     if await blacklist_store.is_blocked(message.from_user.id):
         return
+
 
     has_used_bot = await database_pool.fetchval(
         "SELECT EXISTS(SELECT 1 FROM managed_bots WHERE user_id = $1 AND bot_status = 'used')",
@@ -318,6 +349,7 @@ async def on_managed_bot_created(
     if await blacklist_store.is_blocked(owner_id):
         return
 
+
     bot_id = message.managed_bot_created.bot_user.id
     token = await bot.get_managed_bot_token(user_id=bot_id)
     async with Bot(token=token) as child_bot:
@@ -393,6 +425,10 @@ async def on_text(message: Message, blacklist_store: BlacklistStore) -> None:
         return
     if await blacklist_store.is_blocked(message.from_user.id):
         return
+
+
+
+
     text = '''
 📢 各位旅客请注意：
 

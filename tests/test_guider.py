@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import GetChatMember
 from aiogram.types import Update
 
 from shared_config import SharedConfig
@@ -34,8 +36,12 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
         self.request = AsyncMock(return_value=True)
         self.request_patch = patch.object(self.bot.session, "make_request", self.request)
         self.request_patch.start()
+        self.membership = AsyncMock(return_value=SimpleNamespace(status='member'))
+        self.member_patch = patch.object(Bot, 'get_chat_member', new=self.membership)
+        self.member_patch.start()
 
     async def asyncTearDown(self):
+        self.member_patch.stop()
         self.request_patch.stop()
         await self.bot.session.close()
 
@@ -54,6 +60,47 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
             self.bot, update, blacklist_store=self.blacklist, batch_store=self.batches,
             database_pool=self.database,
         )
+
+    async def test_newbot_requires_subscription_before_querying_database(self):
+        self.membership.return_value = SimpleNamespace(status='left')
+        for text in ('/newbot', '/start newbot'):
+            with self.subTest(text=text):
+                await self.feed_message({'text': text})
+                reply = self.request.await_args.args[1]
+                self.assertIn('请先关注频道', reply.text)
+                self.assertEqual(reply.reply_markup.inline_keyboard[0][0].url,
+                                 'https://t.me/+OIGMLJeWcpg4Mjll')
+        self.database.fetchval.assert_not_awaited()
+        self.membership.assert_awaited_with(chat_id=-1004416276422, user_id=456)
+
+    async def test_newbot_subscription_check_failure_stops_service(self):
+        self.membership.side_effect = TelegramForbiddenError(GetChatMember(chat_id=-1004416276422, user_id=456), 'forbidden')
+        await self.feed_message({'text': '/newbot'})
+        self.assertIn('暂时无法检查', self.request.await_args.args[1].text)
+        self.database.fetchval.assert_not_awaited()
+
+    async def test_subscription_statuses(self):
+        for status, is_member, expected in (
+            ('member', None, True), ('administrator', None, True), ('creator', None, True),
+            ('restricted', True, True), ('restricted', False, False),
+            ('left', None, False), ('kicked', None, False),
+        ):
+            with self.subTest(status=status, is_member=is_member):
+                self.membership.return_value = SimpleNamespace(status=status, is_member=is_member)
+                message = SimpleNamespace(from_user=SimpleNamespace(id=456), reply=AsyncMock())
+                self.assertEqual(await guider.require_channel_subscription(message, self.bot), expected)
+
+    async def test_managed_bot_completion_also_requires_subscription(self):
+        self.membership.return_value = SimpleNamespace(status='left')
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=456), chat=SimpleNamespace(id=456),
+            managed_bot_created=SimpleNamespace(bot_user=SimpleNamespace(id=789)), reply=AsyncMock(),
+        )
+        with patch.object(Bot, 'get_managed_bot_token', new=AsyncMock()) as token:
+            await guider.on_managed_bot_created(message, self.bot, self.blacklist, self.database)
+        token.assert_not_awaited()
+        self.database.fetchval.assert_not_awaited()
+        self.assertIn('请先关注频道', message.reply.await_args.args[0])
 
     async def test_newbot_existing_used_bot_stops_setup(self):
         self.database.fetchval.side_effect = None
@@ -160,6 +207,18 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(self.request.await_count, int(should_reply))
             finally:
                 await stores.close()
+
+    async def test_media_non_subscriber_gets_channel_link_without_database_access(self):
+        self.membership.return_value = SimpleNamespace(status='left')
+        await self.feed_message({
+            "photo": [{"file_id": "id", "file_unique_id": "unique", "width": 1, "height": 1}],
+        })
+        reply = self.request.await_args.args[1]
+        self.assertIn('关注后请重新发送媒体', reply.text)
+        self.assertEqual(reply.reply_markup.inline_keyboard[0][0].url, 'https://t.me/+OIGMLJeWcpg4Mjll')
+        self.database.fetchval.assert_not_awaited()
+        self.batches.count_by_uploader.assert_not_awaited()
+        self.membership.assert_awaited_once_with(chat_id=-1004416276422, user_id=456)
 
     async def test_media_with_caption_gets_media_reply(self):
         await self.feed_message({
@@ -309,14 +368,15 @@ class ManagedBotPersistenceTests(unittest.IsolatedAsyncioTestCase):
                     batches.count_by_uploader.reset_mock()
                     batches.count_by_uploader.return_value = count
                     message = SimpleNamespace(from_user=SimpleNamespace(id=user_id), reply=AsyncMock())
-                    await guider.on_media(message, blacklist, batches, pool)
+                    membership_bot = SimpleNamespace(get_chat_member=AsyncMock(return_value=SimpleNamespace(status='member')))
+                    await guider.on_media(message, blacklist, batches, pool, membership_bot)
                     self.assertIn(f'@group{group}bot2', message.reply.await_args.args[0])
                     self.assertEqual(conn.execute('SELECT group_id FROM users WHERE user_id=?', (user_id,)).fetchone(), (group,))
                     if user_id in (1, 4):
                         batches.count_by_uploader.assert_not_awaited()
             self.assertEqual(conn.execute('SELECT credit, created_at FROM users WHERE user_id=5').fetchone(), (8, 1))
             conn.execute('DELETE FROM managed_bots')
-            await guider.on_media(message, blacklist, batches, pool)
+            await guider.on_media(message, blacklist, batches, pool, membership_bot)
             self.assertEqual(message.reply.await_args.args[0], '塔台暂不可用，请向群里反馈')
 
     async def test_insert_and_update_preserves_credit_group_and_created_at(self):

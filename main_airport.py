@@ -19,6 +19,7 @@ import hmac
 import json
 import re
 import asyncio
+import errno
 import os
 import secrets
 import sqlite3
@@ -42,6 +43,7 @@ SEND_BOT_CACHE = BotCache(BOT_CACHE_MAX_SIZE, BOT_CACHE_IDLE_SECONDS)
 
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+from aiohttp import web
 import imagehash
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, html
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -9113,6 +9115,44 @@ async def _on_userbot_message(event) -> None:
 		)
 
 
+async def _start_health_server() -> tuple[web.AppRunner, str]:
+	"""启动用于 Render 端口探测的轻量 HTTP 服务。"""
+	host = os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0"
+	configured_port = os.getenv("PORT", "").strip()
+	initial_port = int(configured_port or 10000)
+	candidate_ports = (
+		(initial_port,)
+		if configured_port
+		else tuple(range(initial_port, initial_port + 10))
+	)
+
+	app = web.Application()
+
+	async def health(_request: web.Request) -> web.Response:
+		return web.json_response({"ok": True, "service": "tgone-userbot"})
+
+	app.router.add_get("/", health)
+	app.router.add_get("/health", health)
+
+	runner = web.AppRunner(app)
+	await runner.setup()
+	last_error: OSError | None = None
+	for port in candidate_ports:
+		site = web.TCPSite(runner, host=host, port=port)
+		try:
+			await site.start()
+		except OSError as exc:
+			last_error = exc
+			if exc.errno != errno.EADDRINUSE or configured_port:
+				await runner.cleanup()
+				raise
+			print(f"⚠️ 健康检查端口 {port} 已被占用，尝试下一个端口。", flush=True)
+			continue
+		return runner, f"http://{host}:{port}"
+
+	await runner.cleanup()
+	raise RuntimeError("找不到可用的健康检查端口（已尝试 10000–10009）") from last_error
+
 async def main() -> None:
 	global bot_name
 	global active_userbot
@@ -9122,7 +9162,11 @@ async def main() -> None:
 	userbot_task = userbot_backup_task = None
 	database_keepalive_task = None
 	cache_cleanup_task = asyncio.create_task(SEND_BOT_CACHE.cleanup_worker())
+
+	health_runner: web.AppRunner | None = None
 	try:
+		health_runner, bind_address = await _start_health_server()
+		print(f"HTTP 健康检查服务已启动：{bind_address}", flush=True)
 		try:
 			me = await _telegram_call_with_retry("main bot get_me", bot.get_me)
 			bot_name = str(getattr(me, "username", "") or "").strip().lstrip("@")
@@ -9264,7 +9308,11 @@ async def main() -> None:
 			try:
 				await SEND_BOT_CACHE.close()
 			finally:
-				await bot.session.close()
+				try:
+					await bot.session.close()
+				finally:
+					if health_runner is not None:
+						await health_runner.cleanup()
 
 
 if __name__ == "__main__":

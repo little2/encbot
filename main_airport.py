@@ -65,6 +65,7 @@ from aiogram.types import (
 	InputMediaDocument,
 	InputMediaPhoto,
 	InputMediaVideo,
+	InputProfilePhotoStatic,
 )
 
 
@@ -3201,6 +3202,8 @@ async def _notify_duty_free_new_batch(
 	batch_id: str,
 	batch_content: str,
 	selected_tags: list[str] | None = None,
+	*,
+	uploader_user_id: int = 0,
 ) -> None:
 	if shadow_bot is None:
 		return
@@ -3252,12 +3255,18 @@ async def _notify_duty_free_new_batch(
 
 
 	try:
+		uploader_text = "未知上传者"
+		if uploader_user_id:
+			uploader_text = await FormatUtils.get_user_hyperlink(
+				bot, {"id": uploader_user_id}, show_uid=False,
+			)
 		await _telegram_call_with_retry(
 			"send new batch to airport duty free group",
 			lambda: shadow_bot.send_message(
 				chat_id=AIRPORT_DUTY_FREE_GROUP_ID,
 				text=(
 					f"{batch_content}{tag_text}\n\n"
+					f"👤 上传者：{uploader_text}\n\n"
 					f"<code>{tower_bot_name}_{escape(normalized_batch_id)}</code>"
 				),
 				parse_mode="HTML",
@@ -3340,6 +3349,7 @@ async def _send_encoded_snapshot(
 				batch_id=batch_id,
 				batch_content=batch_content,
 				selected_tags=list(selected_tags or []),
+				uploader_user_id=owner_user_id,
 			)
 	else:
 		try:
@@ -4016,8 +4026,34 @@ async def cmd_admin(message: Message, command: CommandObject) -> None:
 		"/check_group — 检查机器人各群组/频道的管理员权限",
 		"/setup [link_key] [chat_id] — 设定 shared_invite_link 指定 link_key 的 chat_id（不存在则新增）",
 		"/admin — 查看管理员命令说明",
+		"/setup_tower — 设置塔台头像、显示名称与描述（仅限私聊）",
 	]
 	await message.reply("\n".join(lines))
+
+
+@dp.message(F.chat.type == "private", Command("setup_tower"))
+async def cmd_setup_tower(message: Message) -> None:
+	if not UserManager._is_admin_message(message, ADMIN_USER_IDS):
+		return
+	if message.chat.type != "private":
+		return
+	avatar_path = Path(__file__).resolve().with_name("tower_avatar.jpg")
+	if not avatar_path.is_file():
+		await message.reply("❌ 找不到 tower_avatar.jpg，请将头像放在 main_airport.py 同一目录。")
+		return
+	description = "传入媒体增加飞行期限，传入飞行码(中文乱码)可获得起飞媒体"
+	try:
+		await bot.set_my_profile_photo(
+			photo=InputProfilePhotoStatic(photo=FSInputFile(avatar_path)),
+		)
+		await bot.set_my_name(name="T塔台")
+		await bot.set_my_description(description=description)
+		await bot.set_my_short_description(short_description=description)
+	except TelegramAPIError as exc:
+		print(f"[SETUP_TOWER] profile update failed: {type(exc).__name__}", flush=True)
+		await message.reply("❌ 塔台资料设置未全部完成，请稍后重新执行 /setup_tower。")
+		return
+	await message.reply("✅ 已更新塔台头像，显示名称设为「T塔台」，描述与简介已设置。")
 
 
 @dp.message(F.chat.type == "private", Command("setup"))
@@ -4983,15 +5019,11 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 	async def notify(text: str):
 		if message is not None:
 			return await message.reply(text)
-		if KEY_MAN_ID <= 0:
-			print(f"[INACTIVE_CLEANUP] {text}", flush=True)
-			return None
 		try:
 			return await _telegram_call_with_retry(
 				"send scheduled inactive cleanup status",
-				lambda: bot.send_message(
-					chat_id=KEY_MAN_ID,
-					text=text,
+				lambda: ControlPanel(SharedConfig.get_all()).send(
+					message_text=text,
 				),
 			)
 		except Exception as exc:

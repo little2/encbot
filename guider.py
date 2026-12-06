@@ -436,7 +436,12 @@ async def on_text(message: Message, blacklist_store: BlacklistStore) -> None:
 
 💺 感谢您的理解与配合，祝您旅途愉快！🌤️
 '''
-    await message.reply(text)
+    await message.reply(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="📢 关注频道", url="https://t.me/+OIGMLJeWcpg4Mjll"),
+        ]]),
+    )
 
 
 async def main() -> None:

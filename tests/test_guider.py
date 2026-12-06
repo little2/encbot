@@ -104,15 +104,19 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_newbot_existing_used_bot_stops_setup(self):
         self.database.fetchval.side_effect = None
-        self.database.fetchval.return_value = True
-        await self.feed_message({"text": "/newbot"})
+        self.database.fetchval.return_value = 'private_tower_bot'
+        with patch.object(Bot, 'get_me', new=AsyncMock(return_value=SimpleNamespace(username='main_bot'))):
+            await self.feed_message({"text": "/newbot"})
         self.database.fetchval.assert_awaited_once_with(
-            "SELECT EXISTS(SELECT 1 FROM managed_bots WHERE user_id = $1 AND bot_status = 'used')",
+            "SELECT bot_username FROM managed_bots WHERE user_id = $1 AND bot_status = 'used' "
+            "ORDER BY created_at ASC, bot_id ASC LIMIT 1",
             456,
         )
         self.assertEqual(self.request.await_count, 1)
         self.assertEqual(self.request.await_args.args[1].text, "你已有专属机器人")
-        self.assertIsNone(self.request.await_args.args[1].reply_markup)
+        button = self.request.await_args.args[1].reply_markup.inline_keyboard[0][0]
+        self.assertEqual(button.text, '🛫 申请入群')
+        self.assertEqual(button.url, 'https://t.me/main_bot?start=request')
 
     async def test_newbot_without_used_bot_shows_setup_keyboard(self):
         with patch.object(Bot, 'get_me', new=AsyncMock(return_value=SimpleNamespace(can_manage_bots=True))):
@@ -123,10 +127,12 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_start_newbot_uses_newbot_handler(self):
         self.database.fetchval.side_effect = None
-        self.database.fetchval.return_value = True
-        await self.feed_message({"text": "/start newbot"})
+        self.database.fetchval.return_value = 'private_tower_bot'
+        with patch.object(Bot, 'get_me', new=AsyncMock(return_value=SimpleNamespace(username='main_bot'))):
+            await self.feed_message({"text": "/start newbot"})
         self.database.fetchval.assert_awaited_once_with(
-            "SELECT EXISTS(SELECT 1 FROM managed_bots WHERE user_id = $1 AND bot_status = 'used')",
+            "SELECT bot_username FROM managed_bots WHERE user_id = $1 AND bot_status = 'used' "
+            "ORDER BY created_at ASC, bot_id ASC LIMIT 1",
             456,
         )
         self.assertEqual(self.request.await_args.args[1].text, "你已有专属机器人")

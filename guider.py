@@ -261,12 +261,22 @@ async def on_newbot(
         return
 
 
-    has_used_bot = await database_pool.fetchval(
-        "SELECT EXISTS(SELECT 1 FROM managed_bots WHERE user_id = $1 AND bot_status = 'used')",
+    existing_bot_username = await database_pool.fetchval(
+        "SELECT bot_username FROM managed_bots WHERE user_id = $1 AND bot_status = 'used' "
+        "ORDER BY created_at ASC, bot_id ASC LIMIT 1",
         message.from_user.id,
     )
-    if has_used_bot:
-        await message.reply("你已有专属机器人")
+    if existing_bot_username:
+        main_bot = await bot.get_me()
+        await message.reply(
+            "你已有专属机器人",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="🛫 申请入群",
+                    url=f"https://t.me/{main_bot.username}?start=request",
+                ),
+            ]]),
+        )
         return
 
     if not (await bot.get_me()).can_manage_bots:

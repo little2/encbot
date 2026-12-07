@@ -8823,8 +8823,7 @@ async def extract_encode(
 	try:
 		user_bot_token,user_bot_username = await _select_tower_bot_token(reader_user_id)
 
-		user_bot_username= "ztrunway006bot"
-		user_bot_token = "9056971707:AAH0isXhR57P5m454nApSPXeEBBgKWWsTzM"
+
 
 		if not user_bot_token:
 			if marked_flash_key:

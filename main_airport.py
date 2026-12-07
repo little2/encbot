@@ -185,28 +185,28 @@ def _get_shared_chat_config(name: str) -> dict[str, Any]:
 '''
 {
 	"terminal_channels": {
-        "zttatai2bot": {
-            "chat_id": -1004341122577,
-            "thread_id": 0,
-            "invite_link": "",
-            "admin_bot": "zttatai2bot",
-            "course": "TERMINAL"
-        },
-        "zttatai5bot": {
-            "chat_id": -1004427982027,
-            "thread_id": 0,
-            "invite_link": "",
-            "admin_bot": "zttatai5bot",
-            "course": "TERMINAL"
-        },
-        "di5k31bot": {
-            "chat_id": -1004483544632,
-            "thread_id": 0,
-            "invite_link": "",
-            "admin_bot": "di5k31bot",
-            "course": "TERMINAL"
-        }
-    }
+		"zttatai2bot": {
+			"chat_id": -1004341122577,
+			"thread_id": 0,
+			"invite_link": "",
+			"admin_bot": "zttatai2bot",
+			"course": "TERMINAL"
+		},
+		"zttatai5bot": {
+			"chat_id": -1004427982027,
+			"thread_id": 0,
+			"invite_link": "",
+			"admin_bot": "zttatai5bot",
+			"course": "TERMINAL"
+		},
+		"di5k31bot": {
+			"chat_id": -1004483544632,
+			"thread_id": 0,
+			"invite_link": "",
+			"admin_bot": "di5k31bot",
+			"course": "TERMINAL"
+		}
+	}
 }
 
 '''
@@ -8716,8 +8716,8 @@ async def on_encode_controls(callback: CallbackQuery) -> None:
 	except Exception as exc:
 		await callback.answer(f"更新失败: {exc}", show_alert=True)
 
-
-async def _select_tower_bot_token(user_id: int) -> str:
+# 挑选 sending_bot
+async def _select_tower_bot_token(user_id: int) -> tuple[str, str]:
 	async with database_stores._database.transaction() as conn:
 		user = await conn.fetchrow("SELECT group_id FROM users WHERE user_id = $1", user_id)
 	group_id = user["group_id"] if user else None
@@ -8742,20 +8742,23 @@ async def _select_tower_bot_token(user_id: int) -> str:
 	async with database_stores._database.transaction() as conn:
 		if group_id == 109:
 			selected_bot = await conn.fetchrow("""
-				SELECT bot_token FROM managed_bots
+				SELECT bot_token, bot_username FROM managed_bots
 				WHERE bot_category = 'vip_runway' AND bot_status = 'used'
 				ORDER BY created_at ASC, bot_id ASC LIMIT 1
 			""")
 			
 		elif group_id in (101, 104):
 			selected_bot = await conn.fetchrow("""
-				SELECT bot_token FROM managed_bots
+				SELECT bot_token, bot_username FROM managed_bots
 				WHERE bot_group_id = $1 AND bot_category = 'runway' AND bot_status = 'used'
 				ORDER BY created_at ASC, bot_id ASC LIMIT 1
 			""", user_id % 10)
 		else:
-			return ""
-	return str(selected_bot["bot_token"] or "").strip() if selected_bot else ""
+			return "", ""
+	user_bot_username = str(selected_bot["bot_username"] or "").strip() if selected_bot else ""
+	user_bot_token = str(selected_bot["bot_token"] or "").strip() if selected_bot else ""
+
+	return user_bot_token, user_bot_username
 
 
 async def extract_encode(
@@ -8818,7 +8821,7 @@ async def extract_encode(
 	user_bot_token = ""
 	# print(f"extract_encode: token={token}, data={data}, receiver_id={receiver_id}, flash_seconds={flash_seconds}, marked_flash_key={marked_flash_key}", flush=True)
 	try:
-		user_bot_token = await _select_tower_bot_token(reader_user_id)
+		user_bot_token,user_bot_username = await _select_tower_bot_token(reader_user_id)
 		if not user_bot_token:
 			if marked_flash_key:
 				USED_FLASH_NONCES.pop(marked_flash_key, None)
@@ -8843,13 +8846,66 @@ async def extract_encode(
 		print(f"[TAKEOFF:7947] media delivery failed: {exc}", flush=True)
 		if marked_flash_key:
 			USED_FLASH_NONCES.pop(marked_flash_key, None)
-		if "unauthorized" in str(exc).lower() and user_bot_token:
-			async with database_stores._database.transaction(write=True) as conn:
-				await conn.execute("""
-					UPDATE managed_bots SET bot_status = 'ban', updated_at = $1
-					WHERE bot_token = $2
-				""", int(app_now().timestamp()), user_bot_token)
-			return {"ok": False, "reason": "no_available_tower"}
+
+		exec_lower = str(exc).lower()
+
+		if user_bot_token:
+			if "unauthorized" in exec_lower:
+				async with database_stores._database.transaction(write=True) as conn:
+					await conn.execute("""
+						UPDATE managed_bots SET bot_status = 'ban', updated_at = $1
+						WHERE bot_token = $2
+					""", int(app_now().timestamp()), user_bot_token)
+
+				try:
+					bot_text = f"{user_bot_username} 已经被封禁"
+					await _telegram_call_with_retry(
+						"send scheduled inactive cleanup status",
+						lambda: ControlPanel(SharedConfig.get_all()).send(
+							message_text=bot_text,
+						),
+					)
+				except Exception as exc:
+					print(f"[TAKEOFF] bot ban notification failed: {exc}", flush=True)
+						
+
+				return {"ok": False, "reason": "no_available_tower"}
+			elif any(error.lower() in exec_lower for error in ["user_is_blocked","Forbidden: bot was blocked by the user"]):
+				subbot = None
+				try:
+					userbot_client = getattr(active_userbot, "client", None)
+					if userbot_client is not None and userbot_client.is_connected() and user_bot_username:
+						async def lookup_subbot():
+							if await userbot_client.is_user_authorized():
+								return await userbot_client.get_entity(user_bot_username)
+						subbot = await asyncio.wait_for(lookup_subbot(), timeout=10)
+				except Exception as lookup_exc:
+					# 查询失败不代表机器人被冻结，也不能覆盖原始发送异常。
+					print(f"[TAKEOFF] bot status lookup failed: {type(lookup_exc).__name__}", flush=True)
+
+				if subbot is not None and (
+					getattr(subbot, "deleted", False) or getattr(subbot, "restricted", False)
+				):
+					async with database_stores._database.transaction(write=True) as conn:
+						await conn.execute("""
+							UPDATE managed_bots SET bot_status = 'frozen', updated_at = $1
+							WHERE bot_token = $2
+						""", int(app_now().timestamp()), user_bot_token)
+
+
+					try:
+						bot_text = f"{user_bot_username} 已经被冻结"
+						await _telegram_call_with_retry(
+							"send scheduled inactive cleanup status",
+							lambda: ControlPanel(SharedConfig.get_all()).send(
+								message_text=bot_text,
+							),
+						)
+					except Exception as exc:
+						print(f"[TAKEOFF] bot freeze notification failed: {exc}", flush=True)
+
+
+					return {"ok": False, "reason": "no_available_tower"}
 		raise
 
 	if flash_seconds > 0:

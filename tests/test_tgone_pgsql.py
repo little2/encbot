@@ -1,4 +1,5 @@
 import asyncio
+import os
 from contextlib import asynccontextmanager
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -10,6 +11,11 @@ from utils.tgone_pgsql import PGPool
 
 class PGPoolTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        settings = patch.dict(os.environ)
+        settings.start()
+        self.addCleanup(settings.stop)
+        os.environ.pop("PG_POOL_MIN_SIZE", None)
+        os.environ.pop("PG_POOL_MAX_SIZE", None)
         # 独立的子类防止连接池与 asyncio.Lock 泄漏到其他测试/事件循环。
         class TestPool(PGPool):
             _pool = None
@@ -27,6 +33,32 @@ class PGPoolTests(unittest.IsolatedAsyncioTestCase):
             yield self.conn
 
         self.pool.acquire = Mock(side_effect=acquire)
+
+    async def test_default_pool_uses_small_connection_budget(self):
+        with patch("utils.tgone_pgsql.asyncpg.create_pool", new_callable=AsyncMock) as create:
+            create.return_value = self.pool
+            await self.pg.init_pool()
+        create.assert_awaited_once_with(
+            dsn=self.pg.DSN, min_size=1, max_size=2, command_timeout=self.pg.COMMAND_TIMEOUT)
+
+    async def test_pool_size_can_be_configured(self):
+        with patch.dict(os.environ, {"PG_POOL_MIN_SIZE": "0", "PG_POOL_MAX_SIZE": "1"}), patch(
+            "utils.tgone_pgsql.asyncpg.create_pool", new_callable=AsyncMock
+        ) as create:
+            create.return_value = self.pool
+            await self.pg.init_pool()
+        self.assertEqual(create.await_args.kwargs["min_size"], 0)
+        self.assertEqual(create.await_args.kwargs["max_size"], 1)
+
+    async def test_invalid_pool_settings_fail_before_connecting(self):
+        for minimum, maximum in (("x", "2"), ("-1", "2"), ("2", "1"), ("0", "0")):
+            with self.subTest(minimum=minimum, maximum=maximum), patch.dict(
+                os.environ, {"PG_POOL_MIN_SIZE": minimum, "PG_POOL_MAX_SIZE": maximum}
+            ), patch("utils.tgone_pgsql.asyncpg.create_pool", new_callable=AsyncMock) as create:
+                with self.assertRaises(ValueError):
+                    await self.pg.init_pool()
+                create.assert_not_awaited()
+                self.assertIsNone(self.pg._pool)
 
     async def test_rebuild_does_not_deadlock(self):
         self.pg._pool = self.pool

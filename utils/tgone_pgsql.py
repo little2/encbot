@@ -1,6 +1,7 @@
 # tgone_pgsql.py
 import asyncpg
 import asyncio
+import os
 from functools import wraps
 from inspect import stack
 from typing import Optional, Any, List
@@ -52,8 +53,8 @@ class PGPool:
     DSN: str = ""
 
     # pool params
-    MIN_SIZE: int = 2
-    MAX_SIZE: int = 20
+    MIN_SIZE: int = 1
+    MAX_SIZE: int = 2
     COMMAND_TIMEOUT: float = 30.0
     CLOSE_TIMEOUT: float = 10.0
 
@@ -62,13 +63,20 @@ class PGPool:
         """调用者必须持有 _lock；此方法不重复获取锁。"""
         if not cls.DSN:
             raise RuntimeError("PGPool.DSN is empty. Please pass dsn to init_pool() or set PGPool.DSN")
+        try:
+            min_size = int(os.getenv("PG_POOL_MIN_SIZE", str(cls.MIN_SIZE)))
+            max_size = int(os.getenv("PG_POOL_MAX_SIZE", str(cls.MAX_SIZE)))
+        except ValueError as exc:
+            raise ValueError("PG_POOL_MIN_SIZE 和 PG_POOL_MAX_SIZE 必须是整数") from exc
+        if not 0 <= min_size <= max_size or max_size < 1:
+            raise ValueError("连接池大小必须满足 0 <= PG_POOL_MIN_SIZE <= PG_POOL_MAX_SIZE，且 MAX_SIZE >= 1")
         cls._pool = await asyncpg.create_pool(
             dsn=cls.DSN,
-            min_size=cls.MIN_SIZE,
-            max_size=cls.MAX_SIZE,
+            min_size=min_size,
+            max_size=max_size,
             command_timeout=cls.COMMAND_TIMEOUT,
         )
-        print("✅ PostgreSQL 连接池初始化完成", flush=True)
+        print(f"✅ PostgreSQL 连接池初始化完成（min={min_size}, max={max_size}）", flush=True)
         return cls._pool
 
     @classmethod

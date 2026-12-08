@@ -9163,8 +9163,7 @@ async def _update_lobby_description() -> None:
 		description = f'''
 欢迎来到航站大厅！
 
-📡 目前正在运行的塔台机器人：
-@{bot_name}
+📡 如果塔台炸了，会公布在指路牌： @jczlp2bot
 
 🛫 将「🎟 起飞码」传送给塔台，即可起飞
 

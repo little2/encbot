@@ -15,6 +15,8 @@ SOURCE = Path(__file__).resolve().parents[1] / "main_airport.py"
 
 
 def load_function(name, namespace):
+    if name == "_upload_userbot_backup":
+        namespace.setdefault("_request_stock_backup", AsyncMock(return_value=None))
     namespace.setdefault("TelegramFileId", TelegramFileId)
     namespace.setdefault("secrets", secrets)
     if name.startswith(("_wait_for_x_man", "_wait_for_userbot_media")):

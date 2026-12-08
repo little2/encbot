@@ -463,7 +463,7 @@ X_MAN_REQUEST_LOCK = asyncio.Lock()
 X_MAN_PENDING_REPLY: asyncio.Future[str] | None = None
 X_MAN_PENDING_REQUEST_MESSAGE_ID: int | None = None
 X_MAN_PENDING_FILE_UNIQUE_ID: str | None = None
-X_MAN_REPLY_TIMEOUT_SECONDS = 30
+X_MAN_REPLY_TIMEOUT_SECONDS = 45
 BACKUP_MAN_PENDING_REPLY: asyncio.Future[str] | None = None
 BACKUP_MAN_PENDING_FILE_UNIQUE_ID: str | None = None
 BACKUP_MAN_PENDING_USERBOT_ID: int | None = None
@@ -489,6 +489,7 @@ class MediaForwardTask:
 MEDIA_QUEUE: asyncio.Queue[tuple[Message, dict[str, Any]]] = asyncio.Queue(maxsize=100)
 MEDIA_FORWARD_QUEUE: asyncio.Queue[MediaForwardTask] = asyncio.Queue(maxsize=200)
 active_userbot: Any = None
+userbot_stock_forward_queue: Any = None
 MEDIA_WORKER_COUNT = 3
 MEDIA_FORWARD_INTERVAL_SECONDS = 2.0
 MEDIA_FORWARD_MAX_ATTEMPTS = 3
@@ -1702,11 +1703,44 @@ async def _forward_userbot_media(
 			BACKUP_MAN_PENDING_USERBOT_ID = None
 
 
+async def _request_stock_backup(userbot, job, report):
+	"""Try the existing file reference with stock and confirm userbot receipt."""
+	settings = _get_stock_bot_settings()
+	token = settings.get("bot_token")
+	if not isinstance(token, str) or not token.strip() or not job.get("file_id"):
+		return None
+	try:
+		await report("塔台正在向库存机器人请求支援")
+		async with SEND_BOT_CACHE.use(token.strip()) as stock_bot:
+			uid = job["file_unique_id"]
+			sticker_uid = uid if job["file_type"] == "sticker" else None
+			async with userbot.observe_bot_upload(stock_bot.id, job["receipt_tag"], sticker_uid) as receipt:
+				if not await received_media_store.begin_backup_send(job):
+					return None
+				message = await asyncio.wait_for(_send_media_with_bot(
+					stock_bot, job["file_type"], job["file_id"], job["userbot_id"],
+					False, False, caption=job["receipt_tag"],
+				), timeout=30)
+				if message is None or _extract_media_unique_id(message) != uid:
+					return None
+				try:
+					return await asyncio.wait_for(asyncio.shield(receipt), BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
+				except TimeoutError:
+					return await asyncio.wait_for(userbot.find_bot_upload(
+						stock_bot.id, settings.get("bot_name"), job["receipt_tag"],
+						sticker_uid, job.get("since") or job["first_attempt"],
+					), timeout=10)
+	except Exception as exc:
+		print(f"[STOCK_BACKUP] request failed: {type(exc).__name__}", flush=True)
+	return None
+
+
 async def _upload_userbot_backup(userbot, job, report):
 	"""Send one reserved upload and commit only a receipt from C."""
 	uid = job["file_unique_id"]
 	tag = job["receipt_tag"]
 	sticker_uid = uid if job["file_type"] == "sticker" else None
+	stock_location = None
 
 	async def known_receipt():
 		if receipt.done():
@@ -1735,6 +1769,7 @@ async def _upload_userbot_backup(userbot, job, report):
 			raise ValueError("Uploaded media does not match the requested file_unique_id")
 
 	async def send_from_b():
+		nonlocal stock_location
 		if job["file_id"]:
 			try:
 				await send(job["file_id"])
@@ -1746,6 +1781,10 @@ async def _upload_userbot_backup(userbot, job, report):
 			except TelegramAPIError:
 				pass
 		if await known_receipt():
+			return True
+		await report("塔台调度备用班机中")
+		stock_location = await _request_stock_backup(userbot, job, report)
+		if stock_location or await known_receipt():
 			return True
 		await report("塔台正在制造厂请求")
 		replacement = await _request_x_man(uid, bot)
@@ -1769,11 +1808,13 @@ async def _upload_userbot_backup(userbot, job, report):
 			except TelegramAPIError:
 				await received_media_store.release_rejected_backup(job)
 				raise
-			await report("允许起飞🛫")
-			try:
-				location = await asyncio.wait_for(asyncio.shield(receipt), BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
-			except TimeoutError:
-				location = await reconcile()
+			location = stock_location or await known_receipt()
+			if not location:
+				await report("允许起飞🛫")
+				try:
+					location = await asyncio.wait_for(asyncio.shield(receipt), BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
+				except TimeoutError:
+					location = await reconcile()
 	if location:
 		await received_media_store.complete_backup(job, *location)
 	return location
@@ -1809,7 +1850,7 @@ async def _request_backup_man(
 		if candidate and (accept_file_id is None or await accept_file_id(candidate)):
 			return candidate
 
-	await report("没有可用班机，正在向塔台请求支援")
+	await report("正在向塔台请求支援")
 	job = await received_media_store.reserve_backup(
 		bot.id, userbot.user_id, {**item_data, "file_unique_id": uid},
 	)
@@ -1821,7 +1862,7 @@ async def _request_backup_man(
 	location = await asyncio.wait_for(_upload_userbot_backup(userbot, job, report), timeout=180)
 	if not location:
 		return None
-	await report("已有班机，准备发送🛫")
+	await report("准备起飞🛫")
 	candidate = await _forward_userbot_media(userbot, active_bot, uid, *location)
 	if not candidate:
 		return None
@@ -2037,7 +2078,7 @@ async def _send_all_media_with_bot(
 					bool(item_data.get("no_forward", False)), bool(item_data.get("if_spoiler", False)),
 				)
 			except TelegramBadRequest as exc:
-				print(f"2004:exc=>{exc}",flush=True)
+				print(f"2004:exc=>{exc}=>{file_id}",flush=True)
 				if _is_invalid_media_reference_error(exc):
 					return False
 				raise
@@ -9185,8 +9226,28 @@ async def _prepare_airport_groups() -> None:
 	await _update_lobby_description()
 
 
+def _get_stock_bot_settings() -> dict[str, Any]:
+	try:
+		stock_settings = SharedConfig.get_setting_dict("bot", "stock")
+	except (KeyError, ValueError):
+		return {}
+	stock_bot = next(iter(stock_settings.values()), None)
+	return stock_bot if isinstance(stock_bot, dict) else {}
+
+
+def _get_stock_forward_destination() -> str:
+	stock_bot = _get_stock_bot_settings()
+	bot_name = stock_bot.get("bot_name")
+	if not isinstance(bot_name, str):
+		return ""
+	username = bot_name.strip().lstrip("@").strip()
+	return f"@{username}" if username else ""
+
+
 async def _on_userbot_message(event) -> None:
 	"""Persist late C receipts even after the request handler has timed out."""
+	if userbot_stock_forward_queue is not None:
+		userbot_stock_forward_queue.enqueue(event)
 	if not event.is_private or event.chat_id is None or event.message.media is None:
 		return
 	userbot_id = getattr(active_userbot, "user_id", None)
@@ -9196,7 +9257,12 @@ async def _on_userbot_message(event) -> None:
 	if identity is None:
 		return
 	caption = str(event.message.raw_text or "").strip()
-	if event.sender_id == bot.id and event.chat_id == bot.id:
+	is_backup_sender = event.sender_id == bot.id and event.chat_id == bot.id
+	if not is_backup_sender:
+		stock_token = _get_stock_bot_settings().get("bot_token")
+		stock_id = stock_token.strip().partition(":")[0] if isinstance(stock_token, str) else ""
+		is_backup_sender = stock_id.isdigit() and event.sender_id == int(stock_id) and event.chat_id == int(stock_id)
+	if is_backup_sender:
 		sticker_uid = TelegramFileId.document_unique_id(identity[1]) if event.message.sticker else ""
 		job = await received_media_store.find_backup_receipt(bot.id, userbot_id, caption, sticker_uid)
 		if job:
@@ -9255,10 +9321,12 @@ async def _start_health_server() -> tuple[web.AppRunner, str]:
 async def main() -> None:
 	global bot_name
 	global active_userbot
+	global userbot_stock_forward_queue
 	workers: list[asyncio.Task] = []
 	forward_worker = maintenance_worker = hot_worker = None
 	video_bot_task = backup_bot_task = None
 	userbot_task = userbot_backup_task = None
+	userbot_stock_forward_task = None
 	database_keepalive_task = None
 	cache_cleanup_task = asyncio.create_task(SEND_BOT_CACHE.cleanup_worker())
 
@@ -9288,8 +9356,18 @@ async def main() -> None:
 		# 如果人型机器人有使用
 		if os.getenv("USERBOT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}:
 			from telethon_userbot import TelethonUserbot
+			from utils.userbot_media_forward import PrivateMediaForwardQueue
 			userbot = TelethonUserbot.from_env(_on_userbot_message)
 			active_userbot = userbot
+
+			stock_destination = _get_stock_forward_destination()
+			if stock_destination:
+				userbot_stock_forward_queue = PrivateMediaForwardQueue(
+					userbot.client, destination=stock_destination,
+				)
+				userbot_stock_forward_task = asyncio.create_task(
+					userbot_stock_forward_queue.run(), name="userbot_stock_forward",
+				)
 
 			async def run_userbot() -> None:
 				try:
@@ -9394,12 +9472,14 @@ async def main() -> None:
 			task for task in (
 				forward_worker, maintenance_worker, hot_worker,
 				video_bot_task, backup_bot_task, userbot_task, userbot_backup_task,
+				userbot_stock_forward_task,
 				database_keepalive_task, cache_cleanup_task,
 			) if task is not None
 		)]
 		for task in tasks:
 			task.cancel()
 		await asyncio.gather(*tasks, return_exceptions=True)
+		userbot_stock_forward_queue = None
 		try:
 			if database_stores is not None:
 				await database_stores.close()

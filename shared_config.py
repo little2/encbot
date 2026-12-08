@@ -119,6 +119,23 @@ class SharedConfig:
         return cls._data.copy()
 
     @classmethod
+    def get_setting_dict(cls, *keys: str) -> dict[str, Any]:
+        """读取嵌套配置字典，例如 get_setting_dict("bot", "shadow")。
+
+        键不存在时抛出 KeyError；路径或结果不是字典时抛出 ValueError。
+        """
+        value = cls.get_all()
+        for index, key in enumerate(keys):
+            if not isinstance(value, dict):
+                raise ValueError(f"Setting path {keys[:index]!r} is not a dictionary")
+            if key not in value:
+                raise KeyError(f"Setting path {keys[:index + 1]!r} does not exist")
+            value = value[key]
+        if not isinstance(value, dict):
+            raise ValueError(f"Setting path {keys!r} is not a dictionary")
+        return value
+
+    @classmethod
     def get_var1(cls) -> Any:
         return cls.get("var1")
 

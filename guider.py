@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import signal
 import secrets
+import string
 import time
 
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
@@ -195,7 +196,7 @@ async def on_media(
 
     # guider.py, table : server / chatgroup
 
-    # 101.日光機場頻道 : zttatai5bot 9096564398
+    # 101.日光機場頻道 : zttatai5bot 9096564398 => zttower22bot (9041770820)
     # 104.黃金機場 : di5k31bot 8921915102 ==> @zttower14bot ( 8842350008 ) ==> zttatai325bot ( 9047534558 )
     # 109.夜間機場 : zttower14bot 8842350008. ==> ztrunway2bot ( 9039040482 ) ==> luzai30303bot ( 8803459056 )
 
@@ -287,7 +288,11 @@ async def on_newbot(
         return
 
     # 取一个五位数的随机数，再加上用户的末一码，组成六位数的数字
-    bot_number = secrets.randbelow(100000) * 10 + message.from_user.id % 10
+    
+    bot_number = (secrets.randbelow(90000) + 10000) * 10 + message.from_user.id % 10
+
+    # 随机三个小写英文字母
+    bot_title_header = "".join(secrets.choice(string.ascii_lowercase) for _ in range(3))
 
     keyboard = ReplyKeyboardMarkup(
         keyboard=[[
@@ -296,7 +301,7 @@ async def on_newbot(
                 request_managed_bot=KeyboardButtonRequestManagedBot(
                     request_id=secrets.randbelow(2**31 - 1) + 1,
                     suggested_name="跑道",
-                    suggested_username=f"ztrunway{bot_number}Bot",
+                    suggested_username=f"{bot_title_header}{bot_number}Bot",
                 ),
             )
         ]],

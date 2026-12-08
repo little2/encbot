@@ -1905,6 +1905,10 @@ async def _userbot_backup_worker(userbot):
 		await asyncio.sleep(MEDIA_FORWARD_INTERVAL_SECONDS if job else 5)
 
 
+class SendingBotUnavailableError(RuntimeError):
+	"""The sending bot was confirmed deleted or restricted."""
+
+
 async def _send_all_media(
 	message: Message,
 	data: dict[str, Any],
@@ -1918,6 +1922,38 @@ async def _send_all_media(
 		if not sendingbot_username:
 			active_bot_info = await active_bot.get_me()
 			sendingbot_username = str(active_bot_info.username or "").strip().lstrip("@")
+			userbot_client = getattr(active_userbot, "client", None)
+			_sending_bot = None
+			try:
+				if sendingbot_username and userbot_client is not None and userbot_client.is_connected():
+					async def lookup_sending_bot():
+						if await userbot_client.is_user_authorized():
+							return await userbot_client.get_entity(f"@{sendingbot_username}")
+					_sending_bot = await asyncio.wait_for(lookup_sending_bot(), timeout=10)
+			except Exception as exc:
+				print(f"[TAKEOFF] bot status lookup failed: {type(exc).__name__}", flush=True)
+			if _sending_bot is not None and (
+				getattr(_sending_bot, "deleted", False) or getattr(_sending_bot, "restricted", False)
+			):
+				async with database_stores._database.transaction(write=True) as conn:
+					await conn.execute("""
+						UPDATE managed_bots SET bot_status = 'frozen', updated_at = $1
+						WHERE bot_token = $2
+					""", int(app_now().timestamp()), active_bot.token)
+
+				try:
+					bot_text = f"❗️ {sendingbot_username} 已经被冻结"
+					await _telegram_call_with_retry(
+						"send scheduled inactive cleanup status",
+						lambda: ControlPanel(SharedConfig.get_all()).send(
+							message_text=bot_text,
+						),
+					)
+				except Exception as exc:
+					print(f"[TAKEOFF] bot freeze notification failed: {exc}", flush=True)
+
+				raise SendingBotUnavailableError(f"发送媒体的机器人不可用: @{sendingbot_username}")
+
 		if not sendingbot_username:
 			raise RuntimeError("发送媒体的机器人没有 username")
 
@@ -2001,6 +2037,7 @@ async def _send_all_media_with_bot(
 					bool(item_data.get("no_forward", False)), bool(item_data.get("if_spoiler", False)),
 				)
 			except TelegramBadRequest as exc:
+				print(f"2004:exc=>{exc}",flush=True)
 				if _is_invalid_media_reference_error(exc):
 					return False
 				raise
@@ -8823,7 +8860,9 @@ async def extract_encode(
 	try:
 		user_bot_token,user_bot_username = await _select_tower_bot_token(reader_user_id)
 
-
+		# # TODO
+		# user_bot_username= "ztrunway006bot"
+		# user_bot_token = "9056971707:AAH0isXhR57P5m454nApSPXeEBBgKWWsTzM"
 
 		if not user_bot_token:
 			if marked_flash_key:
@@ -8850,6 +8889,9 @@ async def extract_encode(
 		if marked_flash_key:
 			USED_FLASH_NONCES.pop(marked_flash_key, None)
 
+		if isinstance(exc, SendingBotUnavailableError):
+			return {"ok": False, "reason": "no_available_tower"}
+
 		exec_lower = str(exc).lower()
 
 		if user_bot_token:
@@ -8861,7 +8903,7 @@ async def extract_encode(
 					""", int(app_now().timestamp()), user_bot_token)
 
 				try:
-					bot_text = f"{user_bot_username} 已经被封禁"
+					bot_text = f"❗️ {user_bot_username} 已经被封禁"
 					await _telegram_call_with_retry(
 						"send scheduled inactive cleanup status",
 						lambda: ControlPanel(SharedConfig.get_all()).send(
@@ -8897,7 +8939,7 @@ async def extract_encode(
 
 
 					try:
-						bot_text = f"{user_bot_username} 已经被冻结"
+						bot_text = f"❗️ {user_bot_username} 已经被冻结"
 						await _telegram_call_with_retry(
 							"send scheduled inactive cleanup status",
 							lambda: ControlPanel(SharedConfig.get_all()).send(

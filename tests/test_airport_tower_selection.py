@@ -25,8 +25,8 @@ class TowerSelectionTests(unittest.IsolatedAsyncioTestCase):
             "app_now": lambda: self.now,
         }
         tree = ast.parse((Path(__file__).resolve().parents[1] / "main_airport.py").read_text())
-        nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
-                 and node.name in {"_select_tower_bot_token", "extract_encode"}]
+        nodes = [node for node in tree.body if isinstance(node, (ast.AsyncFunctionDef, ast.ClassDef))
+                 and node.name in {"SendingBotUnavailableError", "_select_tower_bot_token", "extract_encode"}]
         exec(compile(ast.Module(body=nodes, type_ignores=[]), "main_airport.py", "exec",
                      flags=__future__.annotations.compiler_flag), self.ns)
 

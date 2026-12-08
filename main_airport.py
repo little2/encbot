@@ -1747,7 +1747,7 @@ async def _upload_userbot_backup(userbot, job, report):
 				pass
 		if await known_receipt():
 			return True
-		await report("塔台没有可用班机，正在飞机工厂请求支援")
+		await report("塔台正在制造厂请求")
 		replacement = await _request_x_man(uid, bot)
 		if not replacement:
 			return False
@@ -1769,7 +1769,7 @@ async def _upload_userbot_backup(userbot, job, report):
 			except TelegramAPIError:
 				await received_media_store.release_rejected_backup(job)
 				raise
-			await report("正在确认已收到班机")
+			await report("允许起飞🛫")
 			try:
 				location = await asyncio.wait_for(asyncio.shield(receipt), BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
 			except TimeoutError:
@@ -1800,7 +1800,7 @@ async def _request_backup_man(
 	active_bot = sending_bot if sending_bot is not None else bot
 	locations = await received_media_store.get_backup_locations(uid, userbot.user_id)
 	for chat_id, message_id in locations:
-		await report("已找到备份班机，正在移到跑道")
+		await report("使用备份班机，准备起飞🛫")
 		try:
 			candidate = await _forward_userbot_media(userbot, active_bot, uid, chat_id, message_id)
 		except Exception as exc:
@@ -1809,7 +1809,7 @@ async def _request_backup_man(
 		if candidate and (accept_file_id is None or await accept_file_id(candidate)):
 			return candidate
 
-	await report("停机坪没有可用班机，正在向塔台请求支援")
+	await report("没有可用班机，正在向塔台请求支援")
 	job = await received_media_store.reserve_backup(
 		bot.id, userbot.user_id, {**item_data, "file_unique_id": uid},
 	)
@@ -1821,7 +1821,7 @@ async def _request_backup_man(
 	location = await asyncio.wait_for(_upload_userbot_backup(userbot, job, report), timeout=180)
 	if not location:
 		return None
-	await report("已收到班机，正在发送")
+	await report("已有班机，准备发送🛫")
 	candidate = await _forward_userbot_media(userbot, active_bot, uid, *location)
 	if not candidate:
 		return None
@@ -1878,9 +1878,9 @@ async def _resume_userbot_delivery(userbot, row):
 		print(f"[USERBOT_DELIVERY] {key}: {exc}", flush=True)
 	if await received_media_store.settle_delivery(key, outcome, status):
 		text = {
-			"sent": "✅ 等待恢复的资源已送达，使用原申请预留的时间。",
-			"failed": "⚠️ 资源未能送达，已退回本项预留的时间。",
-			"uncertain": "⚠️ 跑道未能确认最终送达，已退回本项预留的时间。",
+			"sent": "✅ 等待恢复的资源已送达，使用原申请预留的飞行期限。",
+			"failed": "⚠️ 资源未能送达(可能被电报完封了)，已退回本项飞行期限。",
+			"uncertain": "⚠️ 跑道未能确认最终送达，已退回本项飞行期限。",
 		}[outcome]
 		await bot.send_message(row["receiver_id"], text)
 

@@ -21,7 +21,11 @@ import secrets
 import string
 import time
 
-from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramAPIError, TelegramForbiddenError, TelegramNotFound,
+    TelegramUnauthorizedError,
+)
+from aiogram.utils.token import TokenValidationError
 import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -148,8 +152,8 @@ async def on_media(
     if await blacklist_store.is_blocked(message.from_user.id):
         return
 
-    if not await require_channel_subscription(message, bot, retry_instruction="关注后请重新发送媒体。"):
-        return
+    # if not await require_channel_subscription(message, bot, retry_instruction="关注后请重新发送媒体。"):
+    #     return
 
 
     user_id = message.from_user.id
@@ -171,14 +175,45 @@ async def on_media(
             RETURNING group_id
         """, user_id, group_id, now)
 
-    tower = await database_pool.fetchval("""
-        SELECT bot_username FROM managed_bots
+    tower_info = await database_pool.fetchrow("""
+        SELECT bot_id,bot_username,bot_token FROM managed_bots
         WHERE bot_group_id = $1 AND bot_status = 'used'
         ORDER BY created_at ASC, bot_id ASC
         LIMIT 1
     """, group_id)
-    if not tower:
 
+    is_tower_available = True
+
+    if not tower_info:
+        is_tower_available = False
+    else:
+
+        if not tower_info['bot_token']:
+            is_tower_available = False
+            print("塔台机器人配置不完整，请联系服务站 @ztTowerServiceBOT。",flush=True)
+        else:
+            try:
+                async with Bot(token=tower_info['bot_token']) as tower_bot:
+                    tower_user = await tower_bot.get_me(request_timeout=10)
+                    if not tower_user.is_bot or not tower_user.username:
+                        print("塔台机器人资料异常，请联系服务站 @ztTowerServiceBOT。", flush=True)
+                        is_tower_available = False
+            except (TokenValidationError, TelegramUnauthorizedError, TelegramForbiddenError, TelegramNotFound) as exc:
+                logging.warning(f"塔台机器人{tower_info['bot_username']}验证失败：%s", type(exc).__name__)
+                await database_pool.execute("""
+                    UPDATE managed_bots SET bot_status = 'ban', updated_at = $1
+                    WHERE bot_id = $2 AND bot_token = $3 AND bot_status = 'used'
+                """, int(time.time()), tower_info['bot_id'], tower_info['bot_token'])
+                is_tower_available = False
+            except (TelegramAPIError, asyncio.TimeoutError) as exc:
+                logging.warning(f"暂时无法验证塔台机器人{tower_info['bot_username']}：%s", type(exc).__name__)
+                await message.reply("暂时无法验证塔台状态，请稍后重新发送媒体。")
+                return
+
+
+
+
+    if not is_tower_available:
         notify_text = (
             "📢 机场广播\n\n"
             "塔台已炸毁（电报官方封禁），请等待善心人捐号后重建。😭\n\n"
@@ -186,12 +221,9 @@ async def on_media(
             "曾捐献账号的旅客可获得专属「专机」，不受公共塔台停运影响。\n\n"
             "诚盼各位旅客协助捐献账号协助重建塔台，"
             "有意者请联系 @ztTowerServiceBOT。"
-           
+
         )
         await message.reply(notify_text)
-
-
-    
         return
 
     # guider.py, table : server / chatgroup
@@ -200,17 +232,13 @@ async def on_media(
     # 104.黃金機場 : di5k31bot 8921915102 ==> @zttower14bot ( 8842350008 ) ==> zttatai325bot ( 9047534558 )
     # 109.夜間機場 : zttower14bot 8842350008. ==> ztrunway2bot ( 9039040482 ) ==> luzai30303bot ( 8803459056 )
 
-    text = f'''
-📢 各位旅客请注意：
-
-⚠️ 鉴于近期战事频繁，为确保飞行安全，请各位旅客改由指定塔台进行起飞作业。✈️
-
-🔒 为避免塔台位置及相关设施遭受攻击，请勿对外泄露、传播或讨论任何塔台相关信息。
-
-🛡️ 感谢各位旅客的理解与配合，祝您飞行平安！
-
-🗼 @{tower}
-'''
+    text = (
+        "📢 各位旅客请注意：\n\n"
+        "⚠️ 鉴于近期战事频繁，为确保飞行安全，请各位旅客改由指定塔台进行起飞作业。✈️\n\n"
+        "🔒 为避免塔台位置及相关设施遭受攻击，请勿对外泄露、传播或讨论任何塔台相关信息。\n\n"
+        "🛡️ 感谢各位旅客的理解与配合，祝您飞行平安！\n\n"
+        f"🗼 @{tower_user.username}"
+    )
     await message.reply(text, protect_content=True)
 
 
@@ -288,7 +316,7 @@ async def on_newbot(
         return
 
     # 取一个五位数的随机数，再加上用户的末一码，组成六位数的数字
-    
+
     bot_number = (secrets.randbelow(90000) + 10000) * 10 + message.from_user.id % 10
 
     # 随机三个小写英文字母

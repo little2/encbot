@@ -340,7 +340,8 @@ async def on_newbot(
     reply_text = (
         "🤖 请点击下方按钮，按照 Telegram 的提示设置跑道机器人。\n\n"
         "设置时可以直接使用默认选项，只需点击「创建（Create）」即可。\n\n"
-        "完成后，我会发送跑道启用链接给你！"
+        "完成后，我会发送跑道启用链接给你！\n\n"
+        "🎈 需要更新到最新版的 telegram 客户端才能顺利创建跑道机器人。"
     )
 
     await message.reply(
@@ -501,7 +502,7 @@ async def main() -> None:
 
         await bot.set_my_commands(
 			[
-				BotCommand(command="start", description="开始"),
+				BotCommand(command="start", description="获取塔台"),
 				BotCommand(command="service", description="连络地勤大叔"),
 				BotCommand(command="newbot", description="建立专属机器人"),
 			],

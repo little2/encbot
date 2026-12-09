@@ -1017,8 +1017,8 @@ def _build_keyboard(encoded: str|None = None) -> InlineKeyboardMarkup:
 	if tower_bot_name:
 		buttons.append(
 			InlineKeyboardButton(
-				text="🪧 指路牌",
-				url=f"https://t.me/jczlp2bot",
+				text="❔常见问题",
+				url=f"https://telegra.ph/zfly-10-27",
 			)
 		)
 

@@ -881,6 +881,16 @@ class AirportDatabaseStores(DatabaseStores):
     received_media: ReceivedMediaStore
     shared_invite_links: SharedInviteLinkStore
 
+    async def list_active_tower_usernames(self) -> list[str]:
+        table = "public.managed_bots" if self.backend == "postgresql" else "managed_bots"
+        async with self._database.transaction() as conn:
+            rows = await conn.fetch(f"""
+                SELECT bot_username FROM {table}
+                WHERE bot_status = 'used' AND bot_category = 'tower'
+                ORDER BY created_at DESC
+            """)
+        return [row["bot_username"] for row in rows]
+
     async def _initialize_restored_schema(self, conn) -> None:
         await super()._initialize_restored_schema(conn)
         await _initialize_airport_schema_on_connection(conn, self.backend)

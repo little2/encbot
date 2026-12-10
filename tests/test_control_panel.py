@@ -1,4 +1,6 @@
 import unittest
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -7,10 +9,11 @@ from aiogram.methods import GetChatMember
 
 from utils.control_panel import ControlPanel
 from utils.chat_membership import UserbotRestrictedError
+from utils.airport_async_stores import create_airport_stores
 
 
 class ControlPanelTests(unittest.IsolatedAsyncioTestCase):
-	async def test_configured_bots_are_added_to_current_terminal_not_their_own_channels(self):
+	async def test_database_bots_are_added_to_current_terminal(self):
 		member = SimpleNamespace(status="member")
 		admin = SimpleNamespace(status="administrator")
 		bot = SimpleNamespace(id=123, get_chat_member=AsyncMock(side_effect=[
@@ -25,10 +28,13 @@ class ControlPanelTests(unittest.IsolatedAsyncioTestCase):
 		}})
 		resolve = AsyncMock(side_effect=[201, 202])
 		repair = AsyncMock()
+		load = AsyncMock(return_value=["first_bot", "@second_bot", "FIRST_BOT", None, ""])
 		result = await panel.check_bot_group_admin_permissions(
 			bot, "example_bot", [("TERMINAL_CHANNEL_ID", -10)], AsyncMock(), repair,
 			resolve_bot_id=resolve,
+			load_tower_usernames=load,
 		)
+		load.assert_awaited_once_with()
 		self.assertEqual(resolve.await_args_list, [call("first_bot"), call("second_bot")])
 		self.assertEqual(repair.await_args_list, [
 			call(-10, 201, "first_bot"), call(-10, 202, "second_bot"),
@@ -50,6 +56,7 @@ class ControlPanelTests(unittest.IsolatedAsyncioTestCase):
 		result = await panel.check_bot_group_admin_permissions(
 			bot, "example_bot", [("TERMINAL_CHANNEL_ID", -10)], AsyncMock(), repair, shadow,
 			AsyncMock(side_effect=[ValueError("unknown bot"), 202]),
+			load_tower_usernames=AsyncMock(return_value=["bad_bot", "good_bot"]),
 		)
 		self.assertIn("配置失败] @bad_bot", result)
 		self.assertIn("配置成功] @good_bot", result)
@@ -62,14 +69,56 @@ class ControlPanelTests(unittest.IsolatedAsyncioTestCase):
 		repair, resolve = AsyncMock(), AsyncMock()
 		result = await panel.check_bot_group_admin_permissions(
 			bot, "example_bot", [], AsyncMock(), repair, resolve_bot_id=resolve,
+			load_tower_usernames=AsyncMock(return_value=["other_bot"]),
 		)
 		self.assertIn("TERMINAL_CHANNEL_ID 尚未配置", result)
 		resolve.assert_not_awaited()
 		repair.assert_not_awaited()
 		result = await panel.check_bot_group_admin_permissions(
 			bot, "example_bot", [("TERMINAL_CHANNEL_ID", -10)], AsyncMock(),
+			load_tower_usernames=AsyncMock(return_value=["other_bot"]),
 		)
 		self.assertIn("userbot 未启用", result)
+
+	async def test_database_failure_is_in_report(self):
+		bot = SimpleNamespace(id=123, get_chat_member=AsyncMock(return_value=SimpleNamespace(status="administrator")))
+		resolve = AsyncMock()
+		result = await ControlPanel({}).check_bot_group_admin_permissions(
+			bot, "example_bot", [("TERMINAL_CHANNEL_ID", -10)], AsyncMock(),
+			resolve_bot_id=resolve,
+			load_tower_usernames=AsyncMock(side_effect=RuntimeError("database offline")),
+		)
+		self.assertIn("无法从数据库读取塔台机器人: database offline", result)
+		resolve.assert_not_awaited()
+
+	async def test_empty_database_does_not_use_configured_admin_bots(self):
+		bot = SimpleNamespace(id=123, get_chat_member=AsyncMock(return_value=SimpleNamespace(status="administrator")))
+		resolve = AsyncMock()
+		result = await ControlPanel({"terminal_channels": {"a": {"admin_bot": "old_bot"}}}).check_bot_group_admin_permissions(
+			bot, "example_bot", [("TERMINAL_CHANNEL_ID", -10)], AsyncMock(),
+			resolve_bot_id=resolve, load_tower_usernames=AsyncMock(return_value=[]),
+		)
+		resolve.assert_not_awaited()
+		self.assertNotIn("old_bot", result)
+
+	async def test_database_selects_only_used_towers_newest_first(self):
+		with tempfile.TemporaryDirectory() as directory:
+			stores = await create_airport_stores(backend="sqlite", sqlite_path=Path(directory) / "test.sqlite3")
+			try:
+				async with stores._database.transaction(write=True) as conn:
+					for bot_id, name, status, category, created in (
+						(1, "old_tower", "used", "tower", 10),
+						(2, "new_tower", "used", "tower", 20),
+						(3, "banned_tower", "ban", "tower", 30),
+						(4, "runway_bot", "used", "runway", 40),
+					):
+						await conn.execute("""
+							INSERT INTO managed_bots (bot_id, bot_username, bot_status, bot_category, created_at, bot_token, updated_at)
+							VALUES ($1, $2, $3, $4, $5, 'test', $5)
+						""", bot_id, name, status, category, created)
+				self.assertEqual(await stores.list_active_tower_usernames(), ["new_tower", "old_tower"])
+			finally:
+				await stores.close()
 
 	async def test_send_to_control_panel_uses_config_and_closes_session(self):
 		bot = SimpleNamespace(

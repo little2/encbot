@@ -12,6 +12,9 @@ class ControlPanel:
 	def __init__(self, config: dict) -> None:
 		self.config = config
 
+	'''
+	用来检查机器人是否在指定群组或频道中担任管理员，并尝试自动补齐管理员身份，最后返回一份文字报告。
+	'''
 	async def check_bot_group_admin_permissions(
 		self,
 		bot: Bot,
@@ -24,6 +27,7 @@ class ControlPanel:
 		ensure_admin: Callable[[int, int, str], Awaitable[None]] | None = None,
 		shadow_bot: Bot | None = None,
 		resolve_bot_id: Callable[[str], Awaitable[int]] | None = None,
+		load_tower_usernames: Callable[[], Awaitable[Sequence[str]]] | None = None,
 	) -> str:
 		control_panel_chat_id = self.config.get("control_channel")
 		notice_text = f"🔔 机器人名称: @{bot_name}\n"
@@ -43,6 +47,7 @@ class ControlPanel:
 					return member
 
 			try:
+				# 可选，通过 userbot 邀请机器人入群并设置管理员
 				if ensure_admin is not None:
 					# The userbot invites missing bots before attempting promotion.
 					await ensure_admin(chat_id, target_id, target_name)
@@ -56,6 +61,7 @@ class ControlPanel:
 					raise
 				print(f"⚠️ [userbot 设置管理员失败] chat_id={chat_id}: {exc}；尝试 shadow_bot。", flush=True)
 				try:
+					# 尚未成为管理员或无法访问群组：有 ensure_admin 时先尝试通过 userbot 修复；必要时再尝试 shadow_bot。
 					await self._promote_with_shadow_bot(shadow_bot, chat_id, target_id)
 				except Exception as shadow_exc:
 					raise PermissionError(
@@ -109,17 +115,21 @@ class ControlPanel:
 				f"✅[群组检查成功] 机器人已在 {setting_name} = {chat_id} 中并具有管理员权限。\n"
 			)
 
-		terminal_channels = self.config.get("terminal_channels")
-		if isinstance(terminal_channels, dict) and terminal_channels:
+		#确保这些机器人在 TERMINAL_CHANNEL_ID 中具有管理员身份。
+
+		if load_tower_usernames is not None:
 			terminal_chat_id = dict(groups).get("TERMINAL_CHANNEL_ID", 0)
 			if not terminal_chat_id:
 				notice_text += "❌[航站管理员配置失败] TERMINAL_CHANNEL_ID 尚未配置。\n"
 			else:
+				try:
+					tower_usernames = await load_tower_usernames()
+				except Exception as exc:
+					notice_text += f"❌[航站管理员配置失败] 无法从数据库读取塔台机器人: {exc}\n"
+					tower_usernames = []
 				seen_names: set[str] = set()
-				for channel_config in terminal_channels.values():
-					if not isinstance(channel_config, dict):
-						continue
-					target_name = str(channel_config.get("admin_bot") or "").strip().lstrip("@")
+				for username in tower_usernames:
+					target_name = str(username or "").strip().lstrip("@")
 					if not target_name or target_name.lower() in seen_names:
 						continue
 					seen_names.add(target_name.lower())
@@ -129,7 +139,7 @@ class ControlPanel:
 						elif resolve_bot_id is not None:
 							target_id = await resolve_bot_id(target_name)
 						else:
-							raise RuntimeError("userbot 未启用，无法解析 admin_bot 用户名并邀请入群")
+							raise RuntimeError("userbot 未启用，无法解析塔台机器人用户名并邀请入群")
 						member = await get_bot_status(terminal_chat_id, target_id, target_name)
 						if member.status not in ("administrator", "creator"):
 							raise PermissionError(f"操作后身份仍为 {member.status}")

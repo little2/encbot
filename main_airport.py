@@ -182,41 +182,6 @@ def _get_shared_chat_config(name: str) -> dict[str, Any]:
 
 
 #取件码及预览发送群组
-'''
-{
-	"terminal_channels": {
-		"zttatai2bot": {
-			"chat_id": -1004341122577,
-			"thread_id": 0,
-			"invite_link": "",
-			"admin_bot": "zttatai2bot",
-			"course": "TERMINAL"
-		},
-		"zttatai5bot": {
-			"chat_id": -1004427982027,
-			"thread_id": 0,
-			"invite_link": "",
-			"admin_bot": "zttatai5bot",
-			"course": "TERMINAL"
-		},
-		"di5k31bot": {
-			"chat_id": -1004483544632,
-			"thread_id": 0,
-			"invite_link": "",
-			"admin_bot": "di5k31bot",
-			"course": "TERMINAL"
-		}
-	}
-}
-
-'''
-
-
-
-
-
-
-
 
 async def _configure_terminal_channel(bot_name: str) -> None:
 	global TERMINAL_CHANNEL_ID, TERMINAL_CHANNEL_THREAD_ID, AIRPORT_LOBBY_GROUP_ID
@@ -225,13 +190,14 @@ async def _configure_terminal_channel(bot_name: str) -> None:
 	lobby_chat_id = 0
 
 
+	terminal_id = SharedConfig.get("id")
 	terminal_channels_dict = SharedConfig.get("terminal_channels")
 	if not isinstance(terminal_channels_dict, dict):
 		terminal_channels_dict = {}
 	for channel_config in terminal_channels_dict.values():
 		if not isinstance(channel_config, dict):
 			continue
-		if channel_config.get("admin_bot") == bot_name:
+		if channel_config.get("title") == terminal_id:
 			terminal_chat_id = int(channel_config.get("chat_id", 0) or 0)
 			terminal_thread_id = int(channel_config.get("thread_id", 0) or 0)
 			print(f"找到航站频道配置: chat_id={terminal_chat_id}, thread_id={terminal_thread_id}", flush=True)
@@ -3092,6 +3058,7 @@ async def _forward_encoded_if_whitelisted(
 				"if_spoiler": if_spoiler,
 			}
 
+			terminal_id = SharedConfig.get("id")
 			terminal_channels_dict = SharedConfig.get("terminal_channels")
 			if not isinstance(terminal_channels_dict, dict):
 				terminal_channels_dict = {}
@@ -3103,7 +3070,7 @@ async def _forward_encoded_if_whitelisted(
 				preview_batch_settings2["chat_id"] = channel_config.get("chat_id")
 				# print(f"Sending preview to secondary channel: {preview_batch_settings2}", flush=True)
 				try:
-					if channel_config.get("admin_bot") == bot_name:
+					if channel_config.get("title") == terminal_id:
 						published_message = await _send_encoded_preview_message(preview_batch_settings2)
 					else:
 						await _send_encoded_preview_message(preview_batch_settings2)
@@ -9193,6 +9160,7 @@ async def _check_bot_group_admin_permissions() -> str:
 		ensure_admin=active_userbot.ensure_bot_admin if active_userbot and active_userbot.user_id else None,
 		shadow_bot=shadow_bot,
 		resolve_bot_id=active_userbot.resolve_bot_id if active_userbot and active_userbot.user_id else None,
+		load_tower_usernames=database_stores.list_active_tower_usernames,
 	)
 
 

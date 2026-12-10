@@ -163,7 +163,7 @@ async def on_media(
     # 0 是尚未分组的默认值，也需要补齐分组。
     if group_id is None or group_id == 0:
         upload_count = await batch_store.count_by_uploader(user_id)
-        group_id = 104 if upload_count >= 50 else 101
+        group_id = 36 if upload_count >= 50 else 26
         now = int(time.time())
         group_id = await database_pool.fetchval("""
             INSERT INTO users (user_id, group_id, created_at, updated_at)
@@ -228,9 +228,9 @@ async def on_media(
 
     # guider.py, table : server / chatgroup
 
-    # 101.日光機場頻道 : zttatai5bot 9096564398 => zttower22bot (9041770820)
-    # 104.黃金機場 : di5k31bot 8921915102 ==> @zttower14bot ( 8842350008 ) ==> zttatai325bot ( 9047534558 )
-    # 109.夜間機場 : zttower14bot 8842350008. ==> ztrunway2bot ( 9039040482 ) ==> luzai30303bot ( 8803459056 )
+    # [26]101.日光機場頻道 : zttatai5bot 9096564398 => zttower22bot (9041770820) 
+    # [36]104.黃金機場 : di5k31bot 8921915102 ==> @zttower14bot ( 8842350008 ) ==> zttatai325bot ( 9047534558 )
+    # [35]109.夜間機場 : zttower14bot 8842350008. ==> ztrunway2bot ( 9039040482 ) ==> luzai30303bot ( 8803459056 )
 
     text = (
         "📢 各位旅客请注意：\n\n"

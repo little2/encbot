@@ -30,7 +30,7 @@ class GuiderMessageTests(unittest.IsolatedAsyncioTestCase):
             if 'INSERT INTO users' in sql:
                 return params[1]
             if 'SELECT bot_username' in sql:
-                return {101: 'zttatai5bot', 104: 'zttower14bot', 109: 'ztrunway2bot'}[params[0]]
+                return {101: 'zttatai5bot', 36: 'zttower14bot', 109: 'ztrunway2bot'}[params[0]]
             return False
         self.database.fetchval.side_effect = fetchval
         self.request = AsyncMock(return_value=True)
@@ -353,9 +353,9 @@ class ManagedBotPersistenceTests(unittest.IsolatedAsyncioTestCase):
             conn = sqlite3.connect(path)
             self.addCleanup(conn.close)
             conn.execute('INSERT INTO user_info (user_id) VALUES (1)')
-            conn.execute('INSERT INTO users VALUES (4, 7, 104, 1, 1)')
+            conn.execute('INSERT INTO users VALUES (4, 7, 36, 1, 1)')
             conn.execute('INSERT INTO users VALUES (5, 8, 0, 1, 1)')
-            for group in (101, 104, 109):
+            for group in (101, 36, 109):
                 for offset, status, created in ((0, 'free', 1), (1, 'used', 3), (2, 'used', 2)):
                     conn.execute('''INSERT INTO managed_bots
                         (bot_id, bot_token, bot_username, bot_status, bot_group_id, created_at, updated_at)
@@ -369,7 +369,7 @@ class ManagedBotPersistenceTests(unittest.IsolatedAsyncioTestCase):
             pool = SimpleNamespace(fetchval=fetchval)
             blacklist = SimpleNamespace(is_blocked=AsyncMock(return_value=False))
             batches = SimpleNamespace(count_by_uploader=AsyncMock())
-            for user_id, count, group in ((1, 0, 109), (2, 50, 104), (3, 49, 101), (4, 0, 104), (5, 1, 101)):
+            for user_id, count, group in ((1, 0, 109), (2, 50, 36), (3, 49, 101), (4, 0, 36), (5, 1, 101)):
                 with self.subTest(user_id=user_id):
                     batches.count_by_uploader.reset_mock()
                     batches.count_by_uploader.return_value = count

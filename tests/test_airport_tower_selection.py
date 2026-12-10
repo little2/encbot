@@ -52,7 +52,7 @@ class TowerSelectionTests(unittest.IsolatedAsyncioTestCase):
         await self.add_bot(7, 2, "tower", created=2)
         self.ns["batch_store"] = SimpleNamespace(count_by_uploader=AsyncMock())
         for user_id, group, expected in ((11, 109, "token-2"), (12, 101, "token-7"),
-                                         (22, 104, "token-7"), (32, 200, "")):
+                                         (22, 36, "token-7"), (32, 200, "")):
             await self.add_user(user_id, group)
             self.assertEqual(await self.ns["_select_tower_bot_token"](user_id), expected)
         self.ns["batch_store"].count_by_uploader.assert_not_awaited()
@@ -63,7 +63,7 @@ class TowerSelectionTests(unittest.IsolatedAsyncioTestCase):
             await self.stores.batches.upsert_channel_location(
                 f"batch-{index}", -100, index, uploader_user_id=22)
         await self.add_bot(1, 2, "tower")
-        for user_id, expected_group, expected_credit in ((12, 101, 10), (22, 104, 7)):
+        for user_id, expected_group, expected_credit in ((12, 101, 10), (22, 36, 7)):
             token = await asyncio.wait_for(self.ns["_select_tower_bot_token"](user_id), timeout=5)
             self.assertEqual(token, "token-1")
             async with self.stores._database.transaction() as conn:

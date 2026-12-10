@@ -8769,7 +8769,7 @@ async def _select_tower_bot_token(user_id: int) -> tuple[str, str]:
 	if group_id is None or group_id == 0:
 		# 上传计数会使用同一个数据库，须在前面的事务结束后查询。
 		upload_count = await batch_store.count_by_uploader(user_id)
-		group_id = 104 if upload_count >= 50 else 101
+		group_id = 36 if upload_count >= 50 else 26
 		now_timestamp = int(app_now().timestamp())
 		async with database_stores._database.transaction(write=True) as conn:
 			user = await conn.fetchrow("""
@@ -8785,14 +8785,14 @@ async def _select_tower_bot_token(user_id: int) -> tuple[str, str]:
 
 	print(f"group_id={group_id} id={user_id % 10}",flush=True)
 	async with database_stores._database.transaction() as conn:
-		if group_id == 109:
+		if group_id == 35:
 			selected_bot = await conn.fetchrow("""
 				SELECT bot_token, bot_username FROM managed_bots
 				WHERE bot_category = 'vip_runway' AND bot_status = 'used'
 				ORDER BY created_at ASC, bot_id ASC LIMIT 1
 			""")
 			
-		elif group_id in (101, 104):
+		elif group_id in (26, 36):
 			selected_bot = await conn.fetchrow("""
 				SELECT bot_token, bot_username FROM managed_bots
 				WHERE bot_group_id = $1 AND bot_category = 'runway' AND bot_status = 'used'

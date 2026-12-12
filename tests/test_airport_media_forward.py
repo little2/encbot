@@ -400,14 +400,14 @@ class AirportMediaForwardTests(unittest.TestCase):
                 user_e, bot_d,
             )
             edits = [args.args[0] for args in notice.edit_text.await_args_list]
-            self.assertTrue(any("正在停机坪寻觅班机" in text for text in edits))
+            self.assertTrue(any("停机坪查找班机" in text for text in edits))
             if storage_state == "stored":
-                self.assertTrue(any("已找到备份" in text for text in edits))
+                self.assertTrue(any("检查备用班机" in text for text in edits))
             else:
-                self.assertTrue(any("正在向塔台请求支援" in text for text in edits))
+                self.assertTrue(any("申请塔台支援" in text for text in edits))
                 if not b_has_file:
-                    self.assertTrue(any("正在飞机工厂请求支援" in text for text in edits))
-            self.assertIn("恢复处理结束", edits[-1])
+                    self.assertTrue(any("申请班机恢复" in text for text in edits))
+            self.assertIn("班机调度结束", edits[-1])
             if b_has_file or storage_state == "stored":
                 request_x.assert_not_awaited()
             else:
@@ -521,8 +521,8 @@ class AirportMediaForwardTests(unittest.TestCase):
                 self.assertIn("发送中断，恢复处理未完成", edits[-1])
             else:
                 self.assertTrue(any("第 2/2 个资源" in text for text in edits))
-                self.assertIn("恢复处理结束", edits[-1])
-                self.assertIn("已恢复并送出：1；恢复失败：1", edits[-1])
+                self.assertIn("班机调度结束", edits[-1])
+                self.assertIn("已恢复并送达：1 班；暂未恢复：1 班", edits[-1])
             self.assertNotIn("请稍候", edits[-1])
 
         for edit_fails, interrupt in ((False, False), (True, False), (False, True)):

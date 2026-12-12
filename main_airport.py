@@ -1676,7 +1676,7 @@ async def _request_stock_backup(userbot, job, report):
 	if not isinstance(token, str) or not token.strip() or not job.get("file_id"):
 		return None
 	try:
-		await report("塔台正在向库存机器人请求支援")
+		await report("📦 联系机库支援")
 		async with SEND_BOT_CACHE.use(token.strip()) as stock_bot:
 			uid = job["file_unique_id"]
 			sticker_uid = uid if job["file_type"] == "sticker" else None
@@ -1748,11 +1748,11 @@ async def _upload_userbot_backup(userbot, job, report):
 				pass
 		if await known_receipt():
 			return True
-		await report("塔台调度备用班机中")
+		await report("🗼 调度备用班机")
 		stock_location = await _request_stock_backup(userbot, job, report)
 		if stock_location or await known_receipt():
 			return True
-		await report("塔台正在制造厂请求")
+		await report("🛠 联系制造厂")
 		replacement = await _request_x_man(uid, bot)
 		if not replacement:
 			return False
@@ -1776,7 +1776,7 @@ async def _upload_userbot_backup(userbot, job, report):
 				raise
 			location = stock_location or await known_receipt()
 			if not location:
-				await report("允许起飞🛫")
+				await report("📡 等待机库确认")
 				try:
 					location = await asyncio.wait_for(asyncio.shield(receipt), BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
 				except TimeoutError:
@@ -1795,7 +1795,7 @@ async def _request_backup_man(
 		if report_progress is not None:
 			await report_progress(stage)
 
-	await report("正在停机坪寻觅班机")
+	await report("🔎 调度停机坪班机")
 	userbot = active_userbot
 	if userbot is None or not userbot.user_id:
 		return None
@@ -1807,7 +1807,7 @@ async def _request_backup_man(
 	active_bot = sending_bot if sending_bot is not None else bot
 	locations = await received_media_store.get_backup_locations(uid, userbot.user_id)
 	for chat_id, message_id in locations:
-		await report("使用备份班机，准备起飞🛫")
+		await report("🔧 检查备用班机")
 		try:
 			candidate = await _forward_userbot_media(userbot, active_bot, uid, chat_id, message_id)
 		except Exception as exc:
@@ -1816,7 +1816,7 @@ async def _request_backup_man(
 		if candidate and (accept_file_id is None or await accept_file_id(candidate)):
 			return candidate
 
-	await report("正在向塔台请求支援")
+	await report("🗼 申请塔台支援")
 	job = await received_media_store.reserve_backup(
 		bot.id, userbot.user_id, {**item_data, "file_unique_id": uid},
 	)
@@ -1828,7 +1828,7 @@ async def _request_backup_man(
 	location = await asyncio.wait_for(_upload_userbot_backup(userbot, job, report), timeout=180)
 	if not location:
 		return None
-	await report("准备起飞🛫")
+	await report("🛫 备用班机待起飞")
 	candidate = await _forward_userbot_media(userbot, active_bot, uid, *location)
 	if not candidate:
 		return None
@@ -2014,12 +2014,12 @@ async def _send_all_media_with_bot(
 		nonlocal last_recovery_text
 		if recovery_notice is None:
 			return
-		current = f"第 {item_index}/{len(items)} 个资源：{stage}" if item_index else stage
-		footer = "\n请稍候，无需重复获取。" if item_index else ""
-		icon = "⏳" if item_index else ("✅" if stage == "恢复处理结束" and not recovery_failed else "⚠️")
+		current = f"第 {item_index}/{len(items)} 班：{stage}" if item_index else stage
+		footer = "\n请勿重复申请" if item_index else ""
+		icon = "⏳" if item_index else ("✅" if stage == "✅ 班机调度结束" and not recovery_failed else "⚠️")
 		text = (
-			f"{icon} 资源恢复进度\n{current}\n"
-			f"已恢复并送出：{recovery_succeeded}；恢复失败：{recovery_failed}"
+			f"{icon} 机场调度进度\n{current}\n"
+			f"已恢复并送达：{recovery_succeeded} 班；暂未恢复：{recovery_failed} 班"
 			f"{footer}"
 		)
 		if text == last_recovery_text:
@@ -2059,7 +2059,7 @@ async def _send_all_media_with_bot(
 			recovery_notice_sent = True
 			try:
 				recovery_notice = await bot.send_message(
-					chat_id=chat_id, text="⏳ 部分资源暂时无法直接发送，正在恢复，请稍候，无需重复获取。",
+					chat_id=chat_id, text="🗼 塔台调度中",
 				)
 			except Exception as exc:
 				print(f"[MEDIA_SEND] recovery notice failed: {exc}", flush=True)
@@ -2075,7 +2075,7 @@ async def _send_all_media_with_bot(
 						id=f"{data['_request_id']}.{item['_item_index']}", receiver_id=chat_id,
 						runway_id=sending_bot.id, deadline=data["_deadline"], minutes=MEDIA_VIEW_CONSUMPTION_MINUTES,
 					)
-				await report_progress("正在等待恢复任务")
+				await report_progress("⏳ 等候塔台调度")
 				async with BACKUP_FORWARD_SEND_LOCK:
 					delivered = bool(await _request_backup_man(
 						item_data, sending_bot, report_progress=report_progress, accept_file_id=deliver,
@@ -2086,9 +2086,9 @@ async def _send_all_media_with_bot(
 				if not uid:
 					records = await received_media_store.get_by_file_id(file_id)
 					uid = records[0]["file_unique_id"] if records else TelegramFileId.file_id_to_unique_id(file_id)
-				await report_progress("正在等待向 X-MAN 索取媒体")
+				await report_progress("⏳ 等候制造厂调度")
 				async with BACKUP_FORWARD_SEND_LOCK:
-					await report_progress("正在向 X-MAN 索取媒体")
+					await report_progress("🛠 申请班机恢复")
 					replacement = await _request_x_man(uid, sending_bot)
 				if replacement:
 					delivered = await deliver(replacement)
@@ -2096,14 +2096,14 @@ async def _send_all_media_with_bot(
 			print(f"[MEDIA_SEND] recovery failed for item {item['_item_index']}: {exc}", flush=True)
 		if delivered:
 			recovery_succeeded += 1
-			await report_progress("恢复成功，已送出")
+			await report_progress("✅ 班机已送达")
 		elif item_data.get("_delivery_waiting"):
 			skipped_items.append({**item, "_delivery_state": "refunded" if item_data.get("_delivery_refunded") else "waiting"})
-			await report_progress("已退回本项时间" if item_data.get("_delivery_refunded") else "等待回执，原申请将自动处理")
+			await report_progress("🎫 已退回飞行期限" if item_data.get("_delivery_refunded") else "📡 等待送达确认")
 		else:
 			skipped_items.append(item)
 			recovery_failed += 1
-			await report_progress("恢复失败，继续处理其他资源")
+			await report_progress("❌ 班机恢复失败")
 
 	async def flush_group() -> None:
 		nonlocal pending_group, pending_kind
@@ -2195,7 +2195,7 @@ async def _send_all_media_with_bot(
 	finally:
 		if recovery_notice_sent:
 			await update_recovery_notice(
-				"恢复处理结束" if delivery_finished else "发送中断，恢复处理未完成",
+				"✅ 班机调度结束" if delivery_finished else "⚠️ 班机调度中断",
 			)
 
 	return sent_messages, skipped_items
@@ -8145,6 +8145,7 @@ async def on_takeoff_fly(
 				"answer": {
 					"text": (
 						"📢 航站广播\n\n"
+						"👉您需要在「航站大厅」发言，才能继续使用航站服务。\n\n"
 						"为确保航站持续开放，避免因缺少互动而触发电报官方限制，请各位旅客先前往「航站大厅」参与发言交流，让航站保持良好运行。\n\n"
 						"👍 你可以:\n"
 						"回覆对已搭乘班机资源的体验与点评\n"

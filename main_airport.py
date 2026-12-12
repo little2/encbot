@@ -160,7 +160,11 @@ SWITCHBOT_TOKEN = SharedConfig.get("switch_bot_token", "")
 X_MAN_BOT_ID = SharedConfig.get("x_man_bot_id", 0)
 KEY_MAN_ID = SharedConfig.get("key_man_id", 0)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", SharedConfig.get("my_bot_token", ""))
+TERMINAL_ID = SharedConfig.get("id", "")
+
+
+
+BOT_TOKEN = ""  # 在异步启动时按环境变量、数据库、共享配置的顺序解析。
 
 RUNWAY_BOT_TOKEN = SharedConfig.get("runway_bot_token", "")
 
@@ -285,21 +289,11 @@ from textwrap import dedent
 from config import IGNORED_TEXT_SUBSTRINGS
 
 
-if not BOT_TOKEN:
-	raise RuntimeError("Missing bot token. Please set ENCBOT_TOKEN or BOT_TOKEN.")
-
-
-
-
 TELEGRAM_PROXY_URL = os.getenv("TELEGRAM_PROXY_URL", "").strip()
 telegram_session = AiohttpSession(
 	**({"proxy": TELEGRAM_PROXY_URL} if TELEGRAM_PROXY_URL else {})
 )
-bot = Bot(
-	token=BOT_TOKEN,
-	session=telegram_session,
-	default=DefaultBotProperties(link_preview_is_disabled=True),
-)
+bot: Bot | None = None
 dp = Dispatcher()
 
 backup_bot = None
@@ -4463,6 +4457,53 @@ async def cmd_userinfo(message: Message, command: CommandObject) -> None:
 	await message.reply("\n".join(lines))
 
 
+async def _resolve_bot_token() -> str:
+	'''
+	BOT_TOKEN 的读取顺序
+	1. 环境变量 BOT_TOKEN
+	2. 数据库 SELECT bot_id,bot_username,bot_token FROM managed_bots
+			WHERE bot_group_id = TERMINAL_ID AND bot_status = 'used'
+			ORDER BY created_at ASC, bot_id ASC
+			LIMIT 1
+	3. SharedConfig.my_bot_token
+	'''
+
+
+
+	global database_stores
+	token = os.getenv("BOT_TOKEN", "").strip()
+	if token:
+		return token
+
+	if str(TERMINAL_ID).strip():
+		try:
+			terminal_id = int(TERMINAL_ID)
+			if database_stores is None:
+				database_stores = await create_airport_stores(
+					backend=os.getenv("DATABASE_BACKEND", "sqlite"),
+					sqlite_path=user_expire_db_path,
+					database_url=os.getenv("DATABASE_URL", ""),
+				)
+			async with database_stores._database.transaction() as conn:
+				row = await conn.fetchrow("""
+					SELECT bot_id, bot_username, bot_token FROM managed_bots
+					WHERE bot_group_id = $1 AND bot_status = 'used'
+					ORDER BY created_at ASC, bot_id ASC
+					LIMIT 1
+				""", terminal_id)
+			if row:
+				token = str(row["bot_token"] or "").strip()
+				if token:
+					return token
+		except Exception as exc:
+			print(f"⚠️ [BOT_TOKEN] 数据库查询失败：{type(exc).__name__}，尝试共享配置。", flush=True)
+
+	token = str(SharedConfig.get("my_bot_token", "") or "").strip()
+	if not token:
+		raise RuntimeError("未找到机器人 Token：请配置 BOT_TOKEN、managed_bots 或 SharedConfig.my_bot_token")
+	return token
+
+
 async def _initialize_database() -> None:
 	global database_stores, user_expire_cache, blacklist_store
 	global batch_store, batch_view_store, received_media_store, shared_invite_link_store
@@ -4470,11 +4511,12 @@ async def _initialize_database() -> None:
 	global _remove_inactive_user_from_chat, _delete_inactive_user_data
 
 	# Each deployed bot supplies its own DATABASE_URL.
-	database_stores = await create_airport_stores(
-		backend=os.getenv("DATABASE_BACKEND", "sqlite"),
-		sqlite_path=user_expire_db_path,
-		database_url=os.getenv("DATABASE_URL", ""),
-	)
+	if database_stores is None:
+		database_stores = await create_airport_stores(
+			backend=os.getenv("DATABASE_BACKEND", "sqlite"),
+			sqlite_path=user_expire_db_path,
+			database_url=os.getenv("DATABASE_URL", ""),
+		)
 	user_expire_cache = database_stores.users
 	blacklist_store = database_stores.blacklist
 	batch_store = database_stores.batches
@@ -9313,7 +9355,7 @@ async def _start_health_server() -> tuple[web.AppRunner, str]:
 	raise RuntimeError("找不到可用的健康检查端口（已尝试 10000–10009）") from last_error
 
 async def main() -> None:
-	global bot_name
+	global bot_name, bot, BOT_TOKEN
 	global active_userbot
 	global userbot_stock_forward_queue
 	workers: list[asyncio.Task] = []
@@ -9329,6 +9371,12 @@ async def main() -> None:
 		health_runner, bind_address = await _start_health_server()
 		print(f"HTTP 健康检查服务已启动：{bind_address}", flush=True)
 		try:
+			BOT_TOKEN = await _resolve_bot_token()
+			bot = Bot(
+				token=BOT_TOKEN, session=telegram_session,
+				default=DefaultBotProperties(link_preview_is_disabled=True),
+			)
+			database_admin_commands.bot = bot
 			me = await _telegram_call_with_retry("main bot get_me", bot.get_me)
 			bot_name = str(getattr(me, "username", "") or "").strip().lstrip("@")
 			if not bot_name:
@@ -9482,7 +9530,7 @@ async def main() -> None:
 				await SEND_BOT_CACHE.close()
 			finally:
 				try:
-					await bot.session.close()
+					await telegram_session.close()
 				finally:
 					if health_runner is not None:
 						await health_runner.cleanup()

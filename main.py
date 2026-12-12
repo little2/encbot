@@ -11,9 +11,6 @@ import asyncio
 
 PROGRAM = os.getenv("PROGRAM")
 
-
-
-
 if PROGRAM == "TAOHUA":
 	print("\n\nRunning TAOHUA program")
 	from main_taohua import main

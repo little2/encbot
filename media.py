@@ -1,4 +1,7 @@
-"""Print Bot API and Telethon media identities for the same forwarded media."""
+""" 独立程序Print Bot API and Telethon media identities for the same forwarded media.
+主要用途是验证媒体身份对应关系，辅助排查备份和转发问题。结果主要显示在终端，没有机场分组、取件码或数据库存储流程。
+
+"""
 from __future__ import annotations
 
 import asyncio

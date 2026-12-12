@@ -3082,16 +3082,33 @@ async def _forward_encoded_if_whitelisted(
 
 			print(f"No preview payloads to show, sending text fallback", flush=True)
 
-			fallback_message = await _telegram_call_with_retry(
-				"send text fallback",
-				lambda: bot.send_message(
-					chat_id=TERMINAL_CHANNEL_ID,
-					message_thread_id=thread_id,
-					text=display_text,
-					parse_mode="HTML",
-					reply_markup=display_keyboard,
-				),
-			)
+			terminal_id = SharedConfig.get("id")
+			terminal_channels_dict = SharedConfig.get("terminal_channels")
+			if not isinstance(terminal_channels_dict, dict):
+				terminal_channels_dict = {}
+			fallback_message = None
+			for channel_config in terminal_channels_dict.values():
+				if not isinstance(channel_config, dict):
+					continue
+				chat_id = channel_config.get("chat_id")
+				try:
+					sent_message = await _telegram_call_with_retry(
+						"send text fallback",
+						lambda chat_id=chat_id: bot.send_message(
+							chat_id=chat_id,
+							message_thread_id=thread_id,
+							text=display_text,
+							parse_mode="HTML",
+							reply_markup=display_keyboard,
+						),
+					)
+					if channel_config.get("title") == terminal_id:
+						fallback_message = sent_message
+				except Exception as exc:
+					print(f"Failed to send text fallback to channel {chat_id}: {exc}")
+
+			if fallback_message is None:
+				raise RuntimeError("当前机场的文字消息未发送成功，请检查 terminal_channels 配置及频道权限")
 
 			return success_result(fallback_message, "text_fallback")
 

@@ -3046,7 +3046,15 @@ async def _forward_encoded_if_whitelisted(
 		
 	try:
 
+
+		terminal_id = SharedConfig.get("id")
+		terminal_channels_dict = SharedConfig.get("terminal_channels")
+		if not isinstance(terminal_channels_dict, dict):
+			terminal_channels_dict = {}
+
+		current_channel_error = None
 		if preview_show and preview_payloads:
+			published_message = None
 			preview_batch_settings = {
 				"batch_id": batch_id,
 				"user_id": owner_user_id,
@@ -3058,10 +3066,7 @@ async def _forward_encoded_if_whitelisted(
 				"if_spoiler": if_spoiler,
 			}
 
-			terminal_id = SharedConfig.get("id")
-			terminal_channels_dict = SharedConfig.get("terminal_channels")
-			if not isinstance(terminal_channels_dict, dict):
-				terminal_channels_dict = {}
+
 			for channel_config in terminal_channels_dict.values():
 				if not isinstance(channel_config, dict):
 					continue
@@ -3074,18 +3079,23 @@ async def _forward_encoded_if_whitelisted(
 						published_message = await _send_encoded_preview_message(preview_batch_settings2)
 					else:
 						await _send_encoded_preview_message(preview_batch_settings2)
+				except TelegramRetryAfter:
+					raise
 				except Exception as exc:
+					if channel_config.get("title") == terminal_id:
+						current_channel_error = exc
 					print(f"Failed to send preview to channel {channel_config.get('chat_id')}: {exc}")
 
+			if current_channel_error is not None:
+				raise current_channel_error
+			if published_message is None:
+				raise RuntimeError("当前机场的预览消息未发送成功，请检查 terminal_channels 配置及频道权限")
 			return success_result(published_message, "preview")
 		elif preview_show:
 
 			print(f"No preview payloads to show, sending text fallback", flush=True)
 
-			terminal_id = SharedConfig.get("id")
-			terminal_channels_dict = SharedConfig.get("terminal_channels")
-			if not isinstance(terminal_channels_dict, dict):
-				terminal_channels_dict = {}
+
 			fallback_message = None
 			for channel_config in terminal_channels_dict.values():
 				if not isinstance(channel_config, dict):
@@ -3104,9 +3114,15 @@ async def _forward_encoded_if_whitelisted(
 					)
 					if channel_config.get("title") == terminal_id:
 						fallback_message = sent_message
+				except TelegramRetryAfter:
+					raise
 				except Exception as exc:
+					if channel_config.get("title") == terminal_id:
+						current_channel_error = exc
 					print(f"Failed to send text fallback to channel {chat_id}: {exc}")
 
+			if current_channel_error is not None:
+				raise current_channel_error
 			if fallback_message is None:
 				raise RuntimeError("当前机场的文字消息未发送成功，请检查 terminal_channels 配置及频道权限")
 
@@ -3114,76 +3130,51 @@ async def _forward_encoded_if_whitelisted(
 
 
 		else:
-			if DEFAULT_COVER_FILE_ID is None:
-				published_message = await _telegram_call_with_retry(
-					"send default cover",
-					lambda: bot.send_photo(
-						chat_id=TERMINAL_CHANNEL_ID,
-						message_thread_id=thread_id,
-						photo=BufferedInputFile(
-							_get_seline_image_bytes(),
-							filename="seline.jpeg",
-						),
-						caption=caption,
-						reply_markup=display_keyboard if caption else None,
-						parse_mode="HTML" if caption else None,
-					),
-				)
-				DEFAULT_COVER_FILE_ID = (
-					published_message.photo[-1].file_id
-					if published_message.photo
-					else None
-				)
-
-
-
-
-			else:
-				published_message = await _telegram_call_with_retry(
-					"send cached default cover",
-					lambda: bot.send_photo(
-						chat_id=TERMINAL_CHANNEL_ID,
-						message_thread_id=thread_id,
-						photo=DEFAULT_COVER_FILE_ID,
-						caption=caption,
-						reply_markup=display_keyboard if caption else None,
-						parse_mode="HTML" if caption else None,
-					),
-				)
-
-
-			if TERMINAL_CHANNEL_ID_2 != 0:
+			published_message = None
+			for channel_config in terminal_channels_dict.values():
+				if not isinstance(channel_config, dict):
+					continue
+				chat_id = channel_config.get("chat_id")
 				try:
-					print(f"3007::Sending default cover to secondary channel: TERMINAL_CHANNEL_ID_2={TERMINAL_CHANNEL_ID_2}", flush=True)
-					published_message2 = await _telegram_call_with_retry(
-						"send default cover to secondary channel",
-						lambda: bot.send_photo(
-							chat_id=TERMINAL_CHANNEL_ID_2,
+					photo = DEFAULT_COVER_FILE_ID
+					if photo is None:
+						photo = BufferedInputFile(_get_seline_image_bytes(), filename="seline.jpeg")
+					sent_message = await _telegram_call_with_retry(
+						"send default cover",
+						lambda chat_id=chat_id, photo=photo: bot.send_photo(
+							chat_id=chat_id,
 							message_thread_id=thread_id,
-							photo=DEFAULT_COVER_FILE_ID,
+							photo=photo,
 							caption=caption,
 							reply_markup=display_keyboard if caption else None,
 							parse_mode="HTML" if caption else None,
 						),
-					)						
+					)
+					if sent_message.photo:
+						DEFAULT_COVER_FILE_ID = sent_message.photo[-1].file_id
+					if caption is None:
+						sent_message = await _telegram_call_with_retry(
+							"send encoded text",
+							lambda chat_id=chat_id: bot.send_message(
+								chat_id=chat_id,
+								message_thread_id=thread_id,
+								text=display_text,
+								reply_markup=display_keyboard,
+								parse_mode="HTML",
+							),
+						)
+					if channel_config.get("title") == terminal_id:
+						published_message = sent_message
+				except TelegramRetryAfter:
+					raise
 				except Exception as exc:
-					print(f"Failed to send preview to secondary channel: {exc}")
-			else:
-				print(f"No secondary channel configured, TERMINAL_CHANNEL_ID_2={TERMINAL_CHANNEL_ID_2}", flush=True)
-
-
-
-			if caption is None:
-				published_message = await _telegram_call_with_retry(
-					"send encoded text",
-					lambda: bot.send_message(
-						chat_id=TERMINAL_CHANNEL_ID,
-						message_thread_id=thread_id,
-						text=display_text,
-						reply_markup=display_keyboard,
-						parse_mode="HTML",
-					),
-				)
+					if channel_config.get("title") == terminal_id:
+						current_channel_error = exc
+					print(f"Failed to send default cover to channel {chat_id}: {exc}")
+			if current_channel_error is not None:
+				raise current_channel_error
+			if published_message is None:
+				raise RuntimeError("当前机场的默认封面未发送成功，请检查 terminal_channels 配置及频道权限")
 			return success_result(published_message, "default_cover")
 	except TelegramRetryAfter as exc:
 		print(f"[ENCODED_FORWARD] rate limit retries exhausted: {exc}", flush=True)

@@ -254,6 +254,21 @@ class StoryboardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await sender.send_storyboard_photo(bot_id=88, chat_id=7, photo_path=result.path, caption='test')
 
+    async def test_jpeg_cache_upload_does_not_reencode(self):
+        path = self.root / 'cached.jpg'
+        Image.new('RGB', (32, 32), 'blue').save(path, 'JPEG', quality=75)
+        bot = SimpleNamespace(id=99, send_photo=AsyncMock())
+
+        async def call(label, operation):
+            return await operation()
+
+        sender = AirportBotApiSender(bot, call)
+        with patch.object(sender, '_encode_jpeg', side_effect=AssertionError('must not reencode')):
+            await sender.send_storyboard_photo(bot_id=99, chat_id=7, photo_path=path,
+                                               caption='preview', as_jpeg=True)
+        photo = bot.send_photo.await_args.kwargs['photo']
+        self.assertEqual(Path(photo.path), path)
+
     async def test_first_frame_sender_uploads_jpeg_and_preserves_png_cache(self):
         async def call(label, operation):
             return await operation()
@@ -383,6 +398,85 @@ class StoryboardTests(unittest.IsolatedAsyncioTestCase):
         async def call(label, operation):
             return await operation()
         return runtime, bot, message, call
+
+    async def test_intro_lookup_returns_only_matching_cached_video_without_sending(self):
+        runtime, bot, message, call = self.automatic_setup()
+        generated = await runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id='uid')
+        other = await runtime.wait_for_video_preview(bot_id=99, chat_id=7,
+                                                     file_unique_id='other-uid', timeout=1)
+        self.assertIsNone(other)
+        ready = await runtime.wait_for_video_preview(bot_id=99, chat_id=7,
+                                                     file_unique_id='uid', timeout=1)
+        self.assertEqual(ready.path, generated.path)
+        self.assertIsNone(ready.message)
+        bot.send_photo.assert_not_awaited()
+        await runtime.stop()
+
+    async def test_intro_wait_timeout_does_not_cancel_generation_and_late_result_is_cached(self):
+        runtime, bot, message, call = self.automatic_setup()
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.renderer.side_effect
+
+        async def render(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+
+        self.renderer.side_effect = render
+        task = runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id='uid')
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            ready = await runtime.wait_for_video_preview(bot_id=99, chat_id=7,
+                                                         file_unique_id='uid', timeout=0.01)
+            self.assertIsNone(ready)
+            self.assertFalse(task.done())
+            release.set()
+            result = await asyncio.wait_for(task, 2)
+            cached = await runtime.wait_for_video_preview(bot_id=99, chat_id=7,
+                                                          file_unique_id='uid', timeout=1)
+            self.assertEqual(cached.path, result.path)
+            bot.send_photo.assert_not_awaited()
+        finally:
+            release.set()
+            await runtime.stop()
+
+    async def test_cached_preview_bypasses_busy_generation_queue(self):
+        runtime, bot, message, call = self.automatic_setup()
+        await self.service.generate_from_storage(-200, 17, file_unique_id='uid',
+                                                count=4, cols=2, width=1280, theme='frames_only')
+        await runtime._incoming_slot.acquire()
+        try:
+            result = await asyncio.wait_for(runtime.enqueue_video(
+                message, send_preview=True, bot=bot, telegram_call=call, file_unique_id='uid'), 2)
+            self.assertIsNotNone(result)
+            bot.send_video.assert_not_awaited()
+            bot.send_photo.assert_awaited_once()
+        finally:
+            runtime._incoming_slot.release()
+            await runtime.stop()
+
+    async def test_slow_photo_send_does_not_block_next_generation(self):
+        runtime, bot, message, call = self.automatic_setup()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send_photo(**kwargs):
+            entered.set()
+            await release.wait()
+
+        bot.send_photo.side_effect = send_photo
+        first = runtime.enqueue_video(message, send_preview=True, bot=bot, telegram_call=call,
+                                      file_unique_id='uid')
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            second = runtime.enqueue_video(message, bot=bot, telegram_call=call,
+                                           file_unique_id='another-uid')
+            result = await asyncio.wait_for(second, 2)
+            self.assertIsNotNone(result)
+            self.assertFalse(first.done())
+            self.assertEqual(self.renderer.await_count, 2)
+        finally:
+            release.set()
+            await runtime.stop()
 
     async def test_automatic_preview_runs_in_background_for_pending_upload_without_db_changes(self):
         runtime, bot, message, call = self.automatic_setup()

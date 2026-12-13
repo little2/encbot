@@ -13,6 +13,7 @@ from utils.telegram_gate import (
     TelegramGate,
     TelegramRateLimitMiddleware,
     telegram_call,
+    capture_telegram_timing,
 )
 
 
@@ -31,6 +32,39 @@ def _run(coro):
 
 
 class TelegramGateTests(unittest.TestCase):
+    def test_timing_separates_gate_waits_from_transport_request_and_resets(self):
+        gate = self._fast_gate()
+        middleware = TelegramRateLimitMiddleware(gate)
+        events = []
+
+        async def scenario():
+            request = AsyncMock(return_value='ok')
+            with capture_telegram_timing(lambda event, **details: events.append((event, details))):
+                result = await gate.call('upload preview', lambda: middleware(
+                    request, SimpleNamespace(), SendMessage(chat_id=7, text='preview')))
+            count = len(events)
+            await gate.call('unrelated', lambda: _async_value(None))
+            self.assertEqual(len(events), count)
+            return result
+
+        self.assertEqual(_run(scenario()), 'ok')
+        stages = {details['stage'] for _, details in events}
+        self.assertTrue({'并发名额等待', '限流等待', '请求执行', 'HTTP请求'} <= stages)
+        http = [details for event, details in events if event == '完成' and details['stage'] == 'HTTP请求']
+        self.assertEqual(len(http), 1)
+        self.assertEqual(http[0]['outcome'], '成功')
+        self.assertGreaterEqual(float(http[0]['elapsed_s']), 0)
+
+    def test_broken_diagnostic_callback_does_not_affect_request(self):
+        def broken(*args, **kwargs):
+            raise ValueError('diagnostics failed')
+
+        async def scenario():
+            with capture_telegram_timing(broken):
+                return await self._fast_gate().call('ok', lambda: _async_value(42))
+
+        self.assertEqual(_run(scenario()), 42)
+
     def _fast_gate(self, **kwargs) -> TelegramGate:
         params = dict(
             max_concurrent=5,

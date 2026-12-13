@@ -38,21 +38,14 @@ from .vthumb import (
     ffmpeg_frame_args,
 )
 
-logger = logging.getLogger(__name__)
+from .timing import get_logger, stage_timer
+
+logger = get_logger(__name__)
 
 MB = 1024 * 1024
 
 
-@contextmanager
-def _stage_timer(stage: str, *, file_unique_id: str):
-    started = perf_counter()
-    outcome = "失败"
-    try:
-        yield
-        outcome = "成功"
-    finally:
-        logger.debug(f"[STORYBOARD] ⏱ {stage} file_unique_id={file_unique_id} "
-              f"elapsed_s={perf_counter() - started:.3f} outcome={outcome}")
+_stage_timer = stage_timer
 
 SUPPORTED_VIDEO_EXTENSIONS = {
     ".3g2", ".3gp", ".asf", ".avi", ".divx", ".flv",
@@ -468,18 +461,20 @@ class StoryboardService:
         ] + args[input_index:]
         started = perf_counter()
         try:
-            subprocess.run(fast_args, check=True, capture_output=True, timeout=min(10, timeout / 2))
+            with _stage_timer("首帧快速探测与抽取"):
+                subprocess.run(fast_args, check=True, capture_output=True, timeout=min(10, timeout / 2))
             if not output_path.is_file() or output_path.stat().st_size == 0:
                 raise RuntimeError("Fast probe produced no frame")
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError) as exc:
             elapsed = perf_counter() - started
-            logger.debug(f"[STORYBOARD] ⚡ 首帧快速探测 outcome=回退 error={type(exc).__name__} "
+            logger.info(f"[STORYBOARD] ⚡ 首帧快速探测 outcome=回退 error={type(exc).__name__} "
                   f"elapsed_s={elapsed:.3f}")
             output_path.unlink(missing_ok=True)
             remaining = timeout - elapsed
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(args, timeout) from exc
-            subprocess.run(args, check=True, capture_output=True, timeout=remaining)
+            with _stage_timer("首帧回退抽取"):
+                subprocess.run(args, check=True, capture_output=True, timeout=remaining)
         else:
             logger.debug(f"[STORYBOARD] ⚡ 首帧快速探测 outcome=成功 "
                   f"elapsed_s={perf_counter() - started:.3f}")
@@ -585,8 +580,16 @@ class StoryboardService:
         try:
             # Lock before semaphore: duplicate requests wait without occupying
             # a worker slot, while unrelated media can continue processing.
+            lock_started = perf_counter()
+            logger.debug("[STORYBOARD] 开始 stage=等待生成锁 file_unique_id=%s", file_unique_id)
             async with self._key_lock(cache_key):
+                logger.debug("[STORYBOARD] 完成 stage=等待生成锁 file_unique_id=%s elapsed_s=%.3f",
+                            file_unique_id, perf_counter() - lock_started)
+                slot_started = perf_counter()
+                logger.debug("[STORYBOARD] 开始 stage=等待渲染名额 file_unique_id=%s", file_unique_id)
                 async with self._semaphore:
+                    logger.debug("[STORYBOARD] 完成 stage=等待渲染名额 file_unique_id=%s elapsed_s=%.3f",
+                                file_unique_id, perf_counter() - slot_started)
                     return await self._generate_locked(
                         file_unique_id=file_unique_id,
                         document=document,
@@ -634,10 +637,11 @@ class StoryboardService:
         progress_callback: Callable[[str, int, int], Any] | None,
     ) -> StoryboardResult:
         if not force_refresh:
-            cached_path = await self._run_blocking(
-                self.cache.get,
-                cache_key,
-            )
+            with _stage_timer("生成前缓存检查", file_unique_id=file_unique_id):
+                cached_path = await self._run_blocking(
+                    self.cache.get,
+                    cache_key,
+                )
             if cached_path is not None:
                 return StoryboardResult(
                     path=cached_path,
@@ -657,7 +661,10 @@ class StoryboardService:
             with tempfile.TemporaryDirectory(
                 prefix="storyboard_"
             ) as temp_dir:
-                output_path = Path(temp_dir) / "storyboard.png"
+                output_path = Path(temp_dir) / (
+                    "storyboard.jpg" if theme_object.name == "frames_only" and not first_frame_only
+                    else "storyboard.png"
+                )
 
                 # VThumb's register() takes the Telegram media object.
                 range_key, file_url = self.range_server.register(
@@ -708,6 +715,12 @@ class StoryboardService:
                       f"overlaps_ffmpeg=True")
                 registration = self.range_server.registrations.get(range_key)
                 measured_bytes = registration.fetched if registration is not None else 0
+                logger.debug(
+                    "[STORYBOARD] 读取汇总 file_unique_id=%s index_s=%.3f sender_acquire_s=%.3f "
+                    "fetched_bytes=%s download_calls=%s overlaps_ffmpeg=True",
+                    file_unique_id, read_stats.index_s, read_stats.sender_acquire_s,
+                    measured_bytes, read_stats.download_calls,
+                )
                 logger.debug(f"[STORYBOARD] ⏱ 索引解析汇总 file_unique_id={file_unique_id} "
                       f"index_s={read_stats.index_s:.3f} index_chunk_s={read_stats.index_chunk_s:.3f} "
                       f"index_bytes={read_stats.index_bytes} index_calls={read_stats.index_calls} "
@@ -777,7 +790,7 @@ class StoryboardService:
                 finally:
                     registration = self.range_server.registrations.get(range_key)
                     if registration is not None:
-                        logger.info(
+                        logger.debug(
                             "Storyboard source read: cache_key=%s fetched_bytes=%s source_bytes=%s",
                             cache_key, registration.fetched, file_size,
                         )
@@ -794,10 +807,11 @@ class StoryboardService:
             width=width, theme=theme, lang=normalize_lang(lang), watermark=watermark,
             first_frame_only=first_frame_only,
         )
-        cached = await self._run_blocking(self.cache.get, key)
+        with _stage_timer("读取图片缓存", file_unique_id=file_unique_id):
+            cached = await self._run_blocking(self.cache.get, key)
         if cached is None:
             return None
-        return StoryboardResult(cached, key, True, "storyboard.png", cached.stat().st_size, 0)
+        return StoryboardResult(cached, key, True, cached.name, cached.stat().st_size, 0)
 
     async def generate_from_storage(
         self,
@@ -824,11 +838,16 @@ class StoryboardService:
         kwargs.pop("_job_entered", None)
         await self._enter_job()
         try:
+            lock_started = perf_counter()
+            logger.debug("[STORYBOARD] 开始 stage=等待存储锁 file_unique_id=%s", file_unique_id)
             async with self._key_lock("storage:" + key):
+                logger.debug("[STORYBOARD] 完成 stage=等待存储锁 file_unique_id=%s elapsed_s=%.3f",
+                            file_unique_id, perf_counter() - lock_started)
                 if not kwargs.get("force_refresh", False):
-                    cached = await self._run_blocking(self.cache.get, key)
+                    with _stage_timer("存储请求缓存检查", file_unique_id=file_unique_id):
+                        cached = await self._run_blocking(self.cache.get, key)
                     if cached is not None:
-                        return StoryboardResult(cached, key, True, "storyboard.png", cached.stat().st_size, 0)
+                        return StoryboardResult(cached, key, True, cached.name, cached.stat().st_size, 0)
                 for attempt in range(2):
                     with _stage_timer("读取存储消息", file_unique_id=file_unique_id):
                         message = await self.userbot.get_messages(storage_chat_id, ids=storage_message_id)

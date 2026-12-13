@@ -6,16 +6,21 @@ import os
 import shutil
 import subprocess
 import tempfile
+from time import perf_counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable
 
 from .i18n import DEFAULT_LANG, t
+from .image_output import jpeg_quality
 
 from PIL import Image, ImageDraw, ImageFont
 
-logger = logging.getLogger(__name__)
+from .timing import get_logger, stage_timer
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -108,13 +113,13 @@ def sample_time(duration: float, index: int, count: int) -> float:
 
 
 def run_process(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        args,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    details = {"command": args[0], "timeout_s": timeout}
+    if "-ss" in args:
+        details["seek_s"] = args[args.index("-ss") + 1]
+    with stage_timer("视频探测" if args[0] == "ffprobe" else "单帧抽取", **details):
+        return subprocess.run(
+            args, check=True, capture_output=True, text=True, timeout=timeout,
+        )
 
 
 def _positive_float(value: object) -> float:
@@ -164,7 +169,7 @@ MIN_FRAME_BYTES = 100
 ACCURATE_SEEK_WINDOW = 8.0
 
 
-def ffmpeg_frame_args(url: str, output: Path, *, input_ss: float, output_ss: float | None = None, copyts: bool = False) -> list[str]:
+def ffmpeg_frame_args(url: str, output: Path, *, input_ss: float, output_ss: float | None = None, copyts: bool = False, frame_width: int = 1280) -> list[str]:
     args = [
         "ffmpeg",
         "-hide_banner",
@@ -184,7 +189,7 @@ def ffmpeg_frame_args(url: str, output: Path, *, input_ss: float, output_ss: flo
             "-frames:v",
             "1",
             "-vf",
-            "scale=1280:-2",
+            f"scale='min(iw,{frame_width})':-2",
             "-q:v",
             "2",
             # Relax ffmpeg's strict-spec check so non-standard inputs that
@@ -210,6 +215,7 @@ def extract_one_frame(
     output: Path,
     timeout: int,
     prefer_accurate: bool = False,
+    frame_width: int = 1280,
 ) -> bool:
     """Grab one jpeg, retrying when keyframe-only seek or EOF miss."""
     timestamp = max(0.0, timestamp)
@@ -230,19 +236,37 @@ def extract_one_frame(
             attempts.append((earlier, None, False))
 
     seen: set[tuple[float, float | None, bool]] = set()
+    deadline = perf_counter() + timeout
     for input_ss, output_ss, copyts in attempts:
         key = (round(input_ss, 3), None if output_ss is None else round(output_ss, 3), copyts)
         if key in seen:
             continue
         seen.add(key)
         output.unlink(missing_ok=True)
+        args = ffmpeg_frame_args(
+            url, output, input_ss=input_ss, output_ss=output_ss, copyts=copyts,
+            frame_width=frame_width,
+        )
+        input_index = args.index("-i")
+        fast_args = args[:input_index] + [
+            "-probesize", "262144", "-analyzeduration", "500000",
+        ] + args[input_index:]
         try:
-            run_process(
-                ffmpeg_frame_args(
-                    url, output, input_ss=input_ss, output_ss=output_ss, copyts=copyts
-                ),
-                timeout,
-            )
+            remaining = deadline - perf_counter()
+            if remaining <= 0:
+                break
+            try:
+                with stage_timer("快速探测抽帧", seek_s=input_ss):
+                    run_process(fast_args, min(10, remaining / 2))
+                    if not _frame_ok(output):
+                        raise RuntimeError("Fast probe produced no frame")
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError):
+                output.unlink(missing_ok=True)
+                remaining = deadline - perf_counter()
+                if remaining <= 0:
+                    break
+                with stage_timer("完整探测回退抽帧", seek_s=input_ss):
+                    run_process(args, remaining)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             logger.warning(
                 "frame at %.3fs failed (in=%.3f out=%s copyts=%s): %s",
@@ -277,6 +301,7 @@ def trim_trailing_duplicates(frames: list[Path], times: list[float]) -> tuple[li
     return frames[:end], times[:end]
 
 
+@stage_timer("批量抽帧")
 def extract_frame_sequence(
     url: str,
     duration: float,
@@ -286,6 +311,8 @@ def extract_frame_sequence(
     progress_callback: Callable[[str, int, int], None] | None = None,
     name_prefix: str = "frame",
     prefer_accurate: bool = False,
+    frame_width: int = 1280,
+    preserve_duplicates: bool = False,
 ) -> tuple[list[Path], list[float]]:
     jobs = [
         (index, sample_time(duration, index, count), tmp_dir / f"{name_prefix}_{index:03}.jpg")
@@ -295,7 +322,7 @@ def extract_frame_sequence(
     workers = min(4, len(jobs)) or 1
     with ThreadPoolExecutor(max_workers=workers) as pool:
         future_map = {
-            pool.submit(extract_one_frame, url, timestamp, path, timeout, prefer_accurate): (index, timestamp, path)
+            pool.submit(copy_context().run, extract_one_frame, url, timestamp, path, timeout, prefer_accurate, frame_width): (index, timestamp, path)
             for index, timestamp, path in jobs
         }
         done = 0
@@ -310,7 +337,7 @@ def extract_frame_sequence(
                 progress_callback("frames", done, count)
     frames = [found[index][0] for index in sorted(found)]
     times = [found[index][1] for index in sorted(found)]
-    return trim_trailing_duplicates(frames, times)
+    return (frames, times) if preserve_duplicates else trim_trailing_duplicates(frames, times)
 
 
 def get_media_info(url: str, timeout: int) -> MediaInfo:
@@ -373,6 +400,7 @@ class Theme:
     stroke_fill: tuple[int, int, int]
     tile_ringfence: bool
     draw_header: bool  # False = skip header block entirely (pure_image)
+    draw_timestamps: bool = True
     # Minimal-mode fields (default keeps all legacy themes behaving exactly as before):
     header_mode: str = "rich"  # "rich" | "minimal"; "rich" = the original multi-line
                                 # metadata block, "minimal" = filename-only single line.
@@ -459,6 +487,8 @@ THEME_MINIMAL_WHITE = Theme(
     header_band_bg=(255, 255, 255),
     footer_band_bg=(255, 255, 255),
 )
+THEME_FRAMES_ONLY = replace(THEME_PURE_IMAGE, name="frames_only", draw_timestamps=False)
+
 THEME_BY_NAME: dict[str, Theme] = {
     t.name: t
     for t in (
@@ -466,6 +496,7 @@ THEME_BY_NAME: dict[str, Theme] = {
         THEME_BLACK_BG,
         THEME_WHITE_BG,
         THEME_PURE_IMAGE,
+        THEME_FRAMES_ONLY,
         THEME_MINIMAL_BLACK,
         THEME_MINIMAL_WHITE,
     )
@@ -492,6 +523,11 @@ def create_contact_sheet(
         progress_callback("metadata", 1, 1)
     tmp_dir = Path(tempfile.mkdtemp(prefix="vthumb_"))
     try:
+        # Decode at the displayed tile width, avoiding oversized JPEGs and resizes.
+        extraction_options = dict(
+            frame_width=max(2, (width - 20 - 8 * (cols - 1)) // cols),
+            preserve_duplicates=not theme.draw_timestamps,
+        )
         frames, times = extract_frame_sequence(
             source.url,
             meta.duration,
@@ -499,9 +535,10 @@ def create_contact_sheet(
             tmp_dir,
             timeout,
             progress_callback,
+            **extraction_options,
         )
         unique = len({_digest(path) for path in frames}) if frames else 0
-        if frames and unique < count and unique <= int(count * 0.85):
+        if theme.draw_timestamps and frames and unique < count and unique <= int(count * 0.85):
             logger.warning(
                 "only %s unique / %s kept / %s requested; accurate-seek retry",
                 unique,
@@ -517,6 +554,7 @@ def create_contact_sheet(
                 progress_callback,
                 name_prefix="acc",
                 prefer_accurate=True,
+                **extraction_options,
             )
         if 0 < len(frames) < count and times:
             calibrated = max(times[-1], meta.duration * len(frames) / (count + 1))
@@ -538,6 +576,7 @@ def create_contact_sheet(
                     progress_callback,
                     name_prefix="retry",
                     prefer_accurate=True,
+                    **extraction_options,
                 )
 
         if not frames:
@@ -547,9 +586,10 @@ def create_contact_sheet(
 
         if progress_callback:
             progress_callback("compose", 0, 1)
-        compose_contact_sheet(
-            source, output_file, frames, times, meta, width, cols, theme, lang=lang, watermark=watermark,
-        )
+        with stage_timer("拼接分镜图", frames=len(frames), cols=cols, width=width):
+            compose_contact_sheet(
+                source, output_file, frames, times, meta, width, cols, theme, lang=lang, watermark=watermark,
+            )
         if progress_callback:
             progress_callback("compose", 1, 1)
         return output_file
@@ -627,7 +667,7 @@ def compose_contact_sheet(
     rows = math.ceil(len(frames) / cols)
 
     header_font = load_font(header_font_size, bold=True) if theme.draw_header else None
-    stamp_font = load_font(stamp_font_size, bold=True)
+    stamp_font = load_font(stamp_font_size, bold=True) if theme.draw_timestamps else None
     watermark = " ".join((watermark or "").split())
     slot = watermark_slot(theme) if watermark else "none"
     wm_font = None
@@ -832,6 +872,8 @@ def compose_contact_sheet(
                 width=1,
             )
 
+        if not theme.draw_timestamps:
+            continue
         stamp = format_time(times[index])
         left, top, right, bottom = draw.textbbox((0, 0), stamp, font=stamp_font, stroke_width=STAMP_STROKE_WIDTH)
         stamp_w = right - left
@@ -861,7 +903,12 @@ def compose_contact_sheet(
             stroke_fill=STAMP_STROKE_FILL,
         )
 
-    sheet.save(output_file, "PNG")
+    use_jpeg = output_file.suffix.lower() in {".jpg", ".jpeg"}
+    with stage_timer("JPEG编码" if use_jpeg else "PNG编码", width=sheet.width, height=sheet.height):
+        if use_jpeg:
+            sheet.save(output_file, "JPEG", quality=jpeg_quality(), subsampling=2)
+        else:
+            sheet.save(output_file, "PNG")
 
 
 def tuple2str(rgb: tuple[int, int, int]) -> str:

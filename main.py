@@ -12,7 +12,7 @@ import asyncio
 PROGRAM = os.getenv("PROGRAM")
 
 if PROGRAM == "TAOHUA":
-	print("\n\nRunning TAOHUA program")
+	print("\n\n🌸 Running TAOHUA program")
 	from main_taohua import main
 else:
 	print("\n\n✈️ Running program")

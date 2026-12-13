@@ -18,7 +18,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, BufferedInputFile, CallbackQuery, ChatJoinRequest, CopyTextButton, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument, KeyboardButton, Message, ReplyKeyboardMarkup
-from aiogram.types import ReplyKeyboardRemove
+from aiogram.types import ReplyKeyboardRemove, FSInputFile
 from aiogram.types import ErrorEvent
 
 from datetime import datetime, timedelta
@@ -278,6 +278,46 @@ user_expire_cache: UserExpireStore
 blacklist_store: BlacklistStore
 batch_store: BatchStore
 received_media_store: ReceivedMediaStore
+storyboard_integration = None
+INTRO_STORYBOARD_WAIT_SECONDS = 60
+
+
+async def _run_storyboard_userbot() -> None:
+	from telethon_userbot import TelethonUserbot
+	from airport_storyboard import StoryboardIntegration
+	from media_storyboard import StoryboardConfig
+
+	global storyboard_integration
+	storyboard_integration = StoryboardIntegration()
+
+	async def on_message(event) -> None:
+		# Tagged video receipts are consumed by observe_bot_upload.
+		pass
+
+	userbot = TelethonUserbot.from_env(on_message)
+
+	async def on_ready() -> None:
+		await storyboard_integration.start(
+			userbot=userbot, stores=database_stores,
+			config=StoryboardConfig(
+				cache_dir=user_expire_db_path.parent / "cache" / "taohua_storyboard",
+				range_port=int(os.getenv("STORYBOARD_RANGE_PORT", "8091")),
+				chunk_size=int(os.getenv("STORYBOARD_CHUNK_KIB", "256")) * 1024,
+				index_concurrency=int(os.getenv("STORYBOARD_INDEX_CONCURRENCY", "3")),
+				max_concurrent_jobs=1,
+			),
+		)
+		print("🎞 [STORYBOARD] 分镜服务已就绪", flush=True)
+
+	await userbot.run_until_shutdown(
+		notify_bot=f"@{bot_name}", on_ready=on_ready,
+		on_disconnect=storyboard_integration.stop,
+	)
+
+
+def _report_storyboard_userbot_exit(task: asyncio.Task) -> None:
+	if not task.cancelled() and task.exception() is not None:
+		print(f"[STORYBOARD_ERROR] {task.exception()}", flush=True)
 
 # Register administrative commands before the catch-all private text handler.
 # Construction does not open a database; the selected stores are bound at startup.
@@ -404,6 +444,31 @@ async def _ask_intro(message: Message, state: FSMContext, text: str) -> None:
 		chat_id=message.chat.id,
 	)
 	await state.update_data(prompt_message_id=prompt.message_id)
+
+
+async def _acknowledge_intro(message: Message, data: dict) -> None:
+	"""先移除强制回复提示，再反馈投稿已进入处理流程。"""
+	prompt_id = data.get("prompt_message_id")
+	if prompt_id:
+		try:
+			await _telegram_call_with_retry(
+				"delete intro prompt",
+				lambda: bot.delete_message(chat_id=message.chat.id, message_id=prompt_id),
+				chat_id=message.chat.id,
+			)
+		except Exception as exc:
+			print(f"[ENCODED_FORWARD] delete intro prompt failed: {exc}", flush=True)
+	try:
+		await _telegram_call_with_retry(
+			"acknowledge intro submission",
+			lambda: message.answer(
+				"✅ 已收到介绍，正在准备预览并发布，请稍候。",
+				reply_markup=ReplyKeyboardRemove(),
+			),
+			chat_id=message.chat.id,
+		)
+	except Exception as exc:
+		print(f"[ENCODED_FORWARD] acknowledge intro failed: {exc}", flush=True)
 
 
 def _extract_media_dict(message: Message) -> dict:
@@ -654,25 +719,36 @@ async def on_backup_media_recovery(message: Message) -> None:
 async def on_media(message: Message, state: FSMContext) -> None:
 	if not message.from_user:
 		return
+
+	if await blacklist_store.is_blocked(int(message.from_user.id)):
+		print("黑名单用户 {message.from_user.id}", flush=True)
+		return
+
 	# 如果不是視頻或文件
 	if not (message.video or message.document):
 		await message.reply("只接受视频或文件消息")
 		print(f"只接受视频或文件消息", flush=True)
 		return
 
-	if await blacklist_store.is_blocked(int(message.from_user.id)):
-		print("黑名单用户 {message.from_user.id}", flush=True)
-		return
-
-
 	media_info = _extract_media_dict(message)
 	file_unique_id = str(media_info.get("file_unique_id", "") or "").strip()
 	if not file_unique_id:
 		await message.reply("❌ 无法识别媒体唯一编号，请重新上传。")
 		return
+
+
 	if await received_media_store.is_accepted(file_unique_id):
 		await message.reply("此媒体已经收过，请勿重复上传。")
 		return
+
+
+	# Generate into the cache keyed by file_unique_id while the user writes an intro.
+	if storyboard_integration is not None:
+		storyboard_integration.enqueue_video(
+			message, bot=bot, telegram_call=_telegram_call_with_retry,
+			file_unique_id=file_unique_id, send_preview=False,
+		)
+
 
 	await _send_media_to_backup_bot(message)
 	file_type = media_info.get("file_type")
@@ -964,6 +1040,159 @@ async def _handle_intro_publish_failure(
 		)
 
 
+async def _upload_intro_thumbnail(
+	message: Message,
+	data: dict,
+	thumb_caption: str,
+	thumb_reply_markup: InlineKeyboardMarkup,
+	*,
+	preview_path: Path | None = None,
+) -> dict[str,str]:
+	"""上传本地分镜或原缩略图，更新 data 中的图片编号并处理异常。"""
+	from media_storyboard.timing import stage_timer, log_telegram_timing
+	from utils.telegram_gate import capture_telegram_timing
+
+	thumb_file_id = data.get("thumb_file_id")
+	try:
+		if SUBSRCIBE_PREVIEW_CHANNEL_ID != 0:
+			print(f"line:720 :{SUBSRCIBE_PREVIEW_CHANNEL_ID}")
+			target_id = SUBSRCIBE_PREVIEW_CHANNEL_ID
+		elif X_MAN_BOT_ID != 0:
+			print(f"line:723 :{X_MAN_BOT_ID}")
+			target_id = X_MAN_BOT_ID
+		else:
+			print(f"line:726 :{CHAT_PUBLIC_GROUP_ID}")
+			target_id = message.from_user.id
+
+		# TODO
+		target_id = 6854193623
+
+		if preview_path is not None:
+			photo = FSInputFile(preview_path)
+		else:
+			buffer = BytesIO()
+			await bot.download(thumb_file_id, destination=buffer)
+			photo = BufferedInputFile(buffer.getvalue(), filename="thumbnail.jpg")
+		with stage_timer("上传投稿预览", file_unique_id=str(data.get("file_unique_id", "") or "")), \
+				capture_telegram_timing(log_telegram_timing):
+			try:
+				thumb_result = await _telegram_call_with_retry(
+					"upload intro thumbnail fallback",
+					lambda: bot.send_photo(
+						chat_id=target_id,
+						photo=photo,
+						caption=thumb_caption,
+						parse_mode="HTML",
+						reply_markup=thumb_reply_markup,
+						protect_content=True,
+					),
+					chat_id=target_id,
+				)
+			except Exception as exc:
+				thumb_result = await _telegram_call_with_retry(
+					"upload intro thumbnail fallback",
+					lambda: bot.send_photo(
+						chat_id=X_MAN_BOT_ID,
+						photo=photo,
+						caption=thumb_caption,
+						parse_mode="HTML",
+						reply_markup=thumb_reply_markup,
+						protect_content=True,
+					),
+					chat_id=X_MAN_BOT_ID,
+				)
+
+				print(f"[ENCODED_FORWARD] thumbnail seek failed: {exc}", flush=True)
+
+
+		thumb_photo = max(
+			thumb_result.photo,
+			key=lambda item: (item.width * item.height, item.file_size or 0),
+		)
+		print(f"thumb_result2_file_id={thumb_photo.file_id}", flush=True)
+
+		thumb_file_id = thumb_photo.file_id
+
+
+
+		data["thumb_file_id"] = thumb_file_id
+		data["thumb_file_unique_id"] = thumb_photo.file_unique_id
+
+		return data
+
+
+
+
+	except TelegramRetryAfter as exc:
+		# The retry wrapper already respected retry_after and exhausted its
+		# attempts. Do not immediately resend via the upload fallback.
+		print(f"[ENCODED_FORWARD] thumbnail rate limited: {exc}", flush=True)
+	except TelegramNetworkError as exc:
+		# Re-uploading cannot repair an exhausted network retry and would only
+		# add more traffic while Telegram is unreachable.
+		print(f"[ENCODED_FORWARD] thumbnail network failure: {exc}", flush=True)
+	except TelegramBadRequest as exc:
+		# A cross-bot file_id may be invalid; upload the bytes as a fallback.
+
+		print(f"[ENCODED_FORWARD] thumbnail bad request: {exc}", flush=True)
+		'''
+		[ENCODED_FORWARD] thumbnail bad request: Telegram server says - Bad Request: chat not found
+Failed to fetch updates - TelegramUnauthorizedError: Telegram server says - Unauthorized
+Sleep for 4.896050 seconds and try again... (tryings = 44809, bot id = 8792766907)
+		'''
+		if "Unauthorized" in str(exc):
+			try:
+				await asyncio.to_thread(
+					SharedConfig._download_from_api,
+					{"text": f"Bot {target_id} - unauthorized error"},
+				)
+			except asyncio.CancelledError:
+				raise
+			except Exception as notification_exc:
+				print(
+					f"[ENCODED_FORWARD] unauthorized notification failed: {notification_exc}",
+					flush=True,
+				)
+
+
+	except Exception as exc:
+		print(f"[ENCODED_FORWARD] download and send thumb failed: {exc}", flush=True)
+
+	return {}
+
+
+async def _prepare_intro_thumbnail(
+	message: Message,
+	data: dict,
+	thumb_caption: str,
+	thumb_reply_markup: InlineKeyboardMarkup,
+) -> None:
+	"""Prefer this video's storyboard; fall back without discarding submission data."""
+	file_unique_id = str(data.get("file_unique_id", "") or "").strip()
+	if storyboard_integration is not None and file_unique_id:
+		try:
+			preview = await storyboard_integration.wait_for_video_preview(
+				bot_id=bot.id,
+				chat_id=int(data.get("source_chat_id") or message.chat.id),
+				file_unique_id=file_unique_id,
+				timeout=INTRO_STORYBOARD_WAIT_SECONDS,
+			)
+			if preview is not None:
+				updated = await _upload_intro_thumbnail(
+					message, data, thumb_caption, thumb_reply_markup, preview_path=preview.path,
+				)
+				if updated:
+					print(f"[STORYBOARD] 投稿采用分镜 file_unique_id={file_unique_id}", flush=True)
+					return
+		except asyncio.CancelledError:
+			raise
+		except Exception as exc:
+			print(f"[STORYBOARD] 投稿分镜不可用 file_unique_id={file_unique_id} error={type(exc).__name__}", flush=True)
+
+	if data.get("thumb_file_id"):
+		await _upload_intro_thumbnail(message, data, thumb_caption, thumb_reply_markup)
+
+
 @dp.message(IntroStates.waiting_intro, F.chat.type == "private", F.text,
 	~F.text.startswith("/"), F.text != "加入菊花台")
 async def on_intro_text(message: Message, state: FSMContext) -> None:
@@ -1007,6 +1236,7 @@ async def on_intro_text(message: Message, state: FSMContext) -> None:
 	else:
 		print(f"[ENCODED_FORWARD] message passed: {text}, check_result={check_result}")
 
+	await _acknowledge_intro(message, data)
 
 	selected_tags = data.get("tags", [])
 	tags_string = " ".join(
@@ -1015,161 +1245,27 @@ async def on_intro_text(message: Message, state: FSMContext) -> None:
 		if str(tag).strip()
 	)	
 
-	preview = None
-	thumb_file_id = ""
+	file_type = data.get("file_type","")
+	file_hash = file_type[0:1]+"_"+data.get("file_id")
+	thumb_reply_markup = InlineKeyboardMarkup(
+		inline_keyboard=[[
+			InlineKeyboardButton(
+				text="📋 复制",
+				copy_text=CopyTextButton(text=file_hash),
+			),
+			InlineKeyboardButton(
+				text="🌿 采菊",
+				url=f"https://t.me/share/url?url={file_hash}",
+			),
+		]]
+	)
+	thumb_caption = ""
+	thumb_caption = f'🌼 {html.escape(text)} '
+	if tags_string:
+		thumb_caption = f"{thumb_caption}\n\n{html.escape(tags_string)}"
 
+	await _prepare_intro_thumbnail(message, data, thumb_caption, thumb_reply_markup)
 
-	thumb_file_id = data.get("thumb_file_id")
-	if thumb_file_id:
-		file_type = data.get("file_type","")
-		file_hash = file_type[0:1]+"_"+data.get("file_id")
-		thumb_reply_markup = InlineKeyboardMarkup(
-			inline_keyboard=[[
-				InlineKeyboardButton(
-					text="📋 复制",
-					copy_text=CopyTextButton(text=file_hash),
-				),
-				InlineKeyboardButton(
-					text="🌿 采菊",
-					url=f"https://t.me/share/url?url={file_hash}",
-				),
-			]]
-		)
-		thumb_caption = ""
-		thumb_caption = f'🌼 {html.escape(text)} '
-		if tags_string:
-			thumb_caption = f"{thumb_caption}\n\n{html.escape(tags_string)}"
-
-		# todo 
-
-		
-
-		try:
-			if SUBSRCIBE_PREVIEW_CHANNEL_ID != 0:
-				print(f"line:720 :{SUBSRCIBE_PREVIEW_CHANNEL_ID}")
-				target_id = SUBSRCIBE_PREVIEW_CHANNEL_ID
-			elif X_MAN_BOT_ID != 0:
-				print(f"line:723 :{X_MAN_BOT_ID}")
-				target_id = X_MAN_BOT_ID
-			else:
-				print(f"line:726 :{CHAT_PUBLIC_GROUP_ID}")
-				target_id = message.from_user.id
-
-			# TODO
-			target_id = 6854193623
-
-				
-			# print(f"line:738 :{target_id}")
-
-			# thumb_result = await _telegram_call_with_retry(
-			# 	"send intro thumbnail",
-			# 	lambda: bot.send_photo(
-			# 		chat_id=target_id,
-			# 		photo=thumb_file_id,
-			# 		caption=thumb_caption,
-			# 		parse_mode="HTML",
-			# 		reply_markup=thumb_reply_markup,
-			# 		protect_content=True,
-			# 	),
-			# 	chat_id=target_id,
-			# )
-
-			# print(f"thumb_result={thumb_result}", flush=True)
-
-			# print(f"thumb_result_file_id={thumb_result.photo[-1].file_id}", flush=True)
-		
-
-			# print(f"line:768 :{exc}")
-			buffer = BytesIO()
-
-			await bot.download(
-				thumb_file_id,
-				destination=buffer,
-			)
-
-			try:
-				thumb_result = await _telegram_call_with_retry(
-					"upload intro thumbnail fallback",
-					lambda: bot.send_photo(
-						chat_id=target_id,
-						photo=BufferedInputFile(
-							buffer.getvalue(),
-							filename="thumbnail.jpg",
-						),
-						caption=thumb_caption,
-						parse_mode="HTML",
-						reply_markup=thumb_reply_markup,
-						protect_content=True,
-					),
-					chat_id=target_id,
-				)
-			except Exception as exc:
-				thumb_result = await _telegram_call_with_retry(
-					"upload intro thumbnail fallback",
-					lambda: bot.send_photo(
-						chat_id=X_MAN_BOT_ID,
-						photo=BufferedInputFile(
-							buffer.getvalue(),
-							filename="thumbnail.jpg",
-						),
-						caption=thumb_caption,
-						parse_mode="HTML",
-						reply_markup=thumb_reply_markup,
-						protect_content=True,
-					),
-					chat_id=X_MAN_BOT_ID,
-				)
-				
-				print(f"[ENCODED_FORWARD] thumbnail seek failed: {exc}", flush=True)
-			
-
-			thumb_photo = thumb_result.photo[-1]
-			print(f"thumb_result2_file_id={thumb_photo.file_id}", flush=True)
-
-			thumb_file_id = thumb_photo.file_id
-			data["thumb_file_id"] = thumb_file_id
-			data["thumb_file_unique_id"] = thumb_photo.file_unique_id
-			
-
-
-
-		except TelegramRetryAfter as exc:
-			# The retry wrapper already respected retry_after and exhausted its
-			# attempts. Do not immediately resend via the upload fallback.
-			print(f"[ENCODED_FORWARD] thumbnail rate limited: {exc}", flush=True)
-		except TelegramNetworkError as exc:
-			# Re-uploading cannot repair an exhausted network retry and would only
-			# add more traffic while Telegram is unreachable.
-			print(f"[ENCODED_FORWARD] thumbnail network failure: {exc}", flush=True)
-		except TelegramBadRequest as exc:
-			# A cross-bot file_id may be invalid; upload the bytes as a fallback.
-
-			print(f"[ENCODED_FORWARD] thumbnail bad request: {exc}", flush=True)
-			'''
-			[ENCODED_FORWARD] thumbnail bad request: Telegram server says - Bad Request: chat not found
-Failed to fetch updates - TelegramUnauthorizedError: Telegram server says - Unauthorized
-Sleep for 4.896050 seconds and try again... (tryings = 44809, bot id = 8792766907)
-			'''
-			if "Unauthorized" in str(exc):
-				try:
-					await asyncio.to_thread(
-						SharedConfig._download_from_api,
-						{"text": f"Bot {target_id} - unauthorized error"},
-					)
-				except asyncio.CancelledError:
-					raise
-				except Exception as notification_exc:
-					print(
-						f"[ENCODED_FORWARD] unauthorized notification failed: {notification_exc}",
-						flush=True,
-					)
-
-
-		except Exception as exc:
-			print(f"[ENCODED_FORWARD] download and send thumb failed: {exc}", flush=True)
-
-
-	
 	url = encode_file_url(data)
 
 	post_text = f'🌼 {html.escape(text)}<a href="{html.escape(url, quote=True)}">ㅤ</a> '
@@ -1179,6 +1275,7 @@ Sleep for 4.896050 seconds and try again... (tryings = 44809, bot id = 879276690
 	# todo
 	alter = "花匣未启春难料"
 	tags_string2 = tags_string
+
 	if "偷拍" in tags_string:
 		tags_string2=tags_string2.replace("偷拍","窥桃")
 		alter = "暗窥桃蕊初含露"
@@ -3783,6 +3880,7 @@ async def _daily_maintenance_worker() -> None:
 async def main() -> None:
 	global bot_name
 	backup_bot_task = None
+	storyboard_userbot_task = None
 	maintenance_worker = None
 	database_keepalive_task = None
 	health_runner: web.AppRunner | None = None
@@ -3807,6 +3905,15 @@ async def main() -> None:
 		bot_name = str(getattr(me, "username", "") or "")
 		print(f"🤖 Bot started as @{bot_name}", flush=True)
 
+		if os.getenv("STORYBOARD_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
+			if os.getenv("USERBOT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}:
+				storyboard_userbot_task = asyncio.create_task(
+					_run_storyboard_userbot(), name="taohua_storyboard_userbot",
+				)
+				storyboard_userbot_task.add_done_callback(_report_storyboard_userbot_exit)
+			else:
+				print("[STORYBOARD] 未启用：需要配置 USERBOT_ENABLED=true", flush=True)
+
 		await say_hello_to_x_man(bot_name)
 		await ControlPanel(SharedConfig.get_all()).check_bot_group_admin_permissions(
 			bot=bot,
@@ -3815,7 +3922,6 @@ async def main() -> None:
 				("CHAT_PUBLIC_GROUP_ID", CHAT_PUBLIC_GROUP_ID),
 				("CHAT_SCHOOL_GROUP_ID", CHAT_SCHOOL_GROUP_ID),
 				("SUBSRCIBE_PREVIEW_CHANNEL_ID", SUBSRCIBE_PREVIEW_CHANNEL_ID),
-				("SUBSRCIBE_PREVIEW_GROUP_ID", SUBSRCIBE_PREVIEW_GROUP_ID),
 			),
 			telegram_call=_telegram_call_with_retry,
 		)
@@ -3864,7 +3970,7 @@ async def main() -> None:
 		# 		f"[STARTUP_NOTIFICATION_ERROR] {type(exc).__name__}: {exc}",
 		# 		flush=True,
 		# 	)
-		await dp.start_polling(bot)
+		await dp.start_polling(bot, close_bot_session=False)
 	except Exception as exception:
 		print(f"[STARTUP_ERROR] {type(exception).__name__}: {exception}", flush=True)
 	
@@ -3879,6 +3985,12 @@ async def main() -> None:
 		if maintenance_worker is not None:
 			maintenance_worker.cancel()
 			await asyncio.gather(maintenance_worker, return_exceptions=True)
+		# Finish rendering/sending while both Telegram clients are still open.
+		if storyboard_integration is not None:
+			await storyboard_integration.stop()
+		if storyboard_userbot_task is not None:
+			storyboard_userbot_task.cancel()
+			await asyncio.gather(storyboard_userbot_task, return_exceptions=True)
 		if database_keepalive_task is not None:
 			database_keepalive_task.cancel()
 			await asyncio.gather(database_keepalive_task, return_exceptions=True)

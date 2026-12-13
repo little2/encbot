@@ -13,7 +13,9 @@ from telethon.requestiter import RequestIter
 
 from .mtproto_range import MTProtoRangeServer
 
-logger = logging.getLogger(__name__)
+from .timing import get_logger, stage_timer
+
+logger = get_logger(__name__)
 
 _read_phase = ContextVar('storyboard_read_phase', default='stream')
 _source_key = ContextVar('storyboard_source_key', default=None)
@@ -141,6 +143,9 @@ class _DownloadIterator:
         else:
             stats.stream_downloads += 1
         started, received, outcome = perf_counter(), 0, '失败'
+        uid = self._server._source_ids.get(key, key)
+        logger.debug("[STORYBOARD] 开始 stage=分块下载 file_unique_id=%s phase=%s offset=%s requested_bytes=%s",
+                    uid, phase, self._options['offset'], self._options['request_size'])
         try:
             item = await self._iterator.__anext__()
             received = len(item)
@@ -225,7 +230,8 @@ class ManagedMTProtoRangeServer(MTProtoRangeServer):
         token = _read_phase.set('index')
         started, fetched_before = perf_counter(), registration.fetched
         try:
-            return await super()._plan_layout(key, registration)
+            with stage_timer("索引解析", file_unique_id=self._source_ids.get(key, key)):
+                return await super()._plan_layout(key, registration)
         finally:
             stats.index_s += perf_counter() - started
             # Upstream holds the source layout lock until planning completes;

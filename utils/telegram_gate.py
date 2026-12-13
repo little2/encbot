@@ -18,12 +18,53 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Optional
 from weakref import WeakKeyDictionary
 
 from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 
 Operation = Callable[[], Awaitable[Any]]
+_timing_callback = ContextVar("telegram_timing_callback", default=None)
+
+
+@contextmanager
+def capture_telegram_timing(callback):
+    """Collect diagnostics only for calls made inside this task's context."""
+    token = _timing_callback.set(callback)
+    try:
+        yield
+    finally:
+        _timing_callback.reset(token)
+
+
+def _timing_event(event, **details):
+    callback = _timing_callback.get()
+    if callback is not None:
+        try:
+            callback(event, **details)
+        except Exception:
+            pass  # Diagnostics must not change request/retry behavior.
+
+
+@contextmanager
+def _timed_call_stage(stage, **details):
+    if _timing_callback.get() is None:
+        yield
+        return
+    started = time.perf_counter()
+    outcome = "失败"
+    _timing_event("开始", stage=stage, **details)
+    try:
+        yield
+        outcome = "成功"
+    except asyncio.CancelledError:
+        outcome = "取消"
+        raise
+    finally:
+        _timing_event("完成", stage=stage, elapsed_s=f"{time.perf_counter() - started:.3f}",
+                      outcome=outcome, **details)
 
 DEFAULT_MAX_CONCURRENT = 20
 # Telegram recommends no more than one message per second in one chat, no
@@ -167,15 +208,21 @@ class TelegramGate:
         key = self._key(chat_id)
         for attempt in range(attempts):
             try:
+                capacity_started = time.perf_counter()
+                _timing_event("开始", stage="并发名额等待", label=label, attempt=attempt + 1)
                 async with self._semaphore:
+                    _timing_event("完成", stage="并发名额等待", label=label, attempt=attempt + 1,
+                                  elapsed_s=f"{time.perf_counter() - capacity_started:.3f}")
                     # Reserve the rate slot only after acquiring capacity.
                     # No await may intervene between this check and dispatch.
-                    await self._wait_turn(
-                        key, self._min_interval(kind, key),
-                        global_weight=global_weight,
-                    )
+                    with _timed_call_stage("限流等待", label=label, attempt=attempt + 1):
+                        await self._wait_turn(
+                            key, self._min_interval(kind, key),
+                            global_weight=global_weight,
+                        )
                     try:
-                        return await operation()
+                        with _timed_call_stage("请求执行", label=label, attempt=attempt + 1):
+                            return await operation()
                     except TelegramRetryAfter as exc:
                         # Publish cooldown before releasing capacity to queued
                         # calls. Already in-flight HTTP requests cannot be recalled.
@@ -183,6 +230,8 @@ class TelegramGate:
                         raise
             except TelegramRetryAfter as exc:
                 delay = max(1, int(exc.retry_after)) + 1
+                _timing_event("重试", stage="Telegram限流", label=label, attempt=attempt + 1,
+                              delay_s=delay, error=type(exc).__name__)
                 # 等待统一交给下一轮 _wait_turn。
                 self._set_cooldown(key, delay)
                 print(
@@ -200,6 +249,8 @@ class TelegramGate:
                 if not retry_network_errors:
                     raise
                 delay = min(2 ** (attempt + 1), 10)
+                _timing_event("重试", stage="网络异常", label=label, attempt=attempt + 1,
+                              delay_s=delay, error=type(exc).__name__)
                 print(
                     f"[TELEGRAM_NETWORK] {label}: {exc}; "
                     f"retry in {delay}s ({attempt + 1}/{attempts})",
@@ -210,7 +261,8 @@ class TelegramGate:
                 )
                 if attempt + 1 >= attempts:
                     raise
-                await asyncio.sleep(delay)
+                with _timed_call_stage("网络重试等待", label=label, attempt=attempt + 1):
+                    await asyncio.sleep(delay)
         raise RuntimeError(f"[TELEGRAM_GATE] {label}: no attempts remaining")
 
     @staticmethod
@@ -267,9 +319,20 @@ class TelegramRateLimitMiddleware:
         else:
             weight = 1
         gate = self.gate if self.gate is not None else _get_token_gate(bot)
+
+        async def request():
+            # This encloses the HTTP request after the transport rate gate.
+            with _timed_call_stage("HTTP请求", label=method_name):
+                if _timing_callback.get() is not None:
+                    from utils.telegram_http_timing import install_http_trace, capture_http_timing
+                    await install_http_trace(getattr(bot, 'session', None))
+                    with capture_http_timing(method_name):
+                        return await make_request(bot, method)
+                return await make_request(bot, method)
+
         return await gate.call(
             method_name,
-            lambda: make_request(bot, method),
+            request,
             chat_id=chat_id,
             kind=kind,
             global_weight=weight,

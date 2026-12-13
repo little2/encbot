@@ -15,6 +15,56 @@ from telethon.tl.types import Document
 
 from media_storyboard import StoryboardConfig, StoryboardService
 from media_storyboard.vthumb import SourceInfo
+from media_storyboard import vthumb
+
+
+class ContactFrameProbeTests(unittest.TestCase):
+    def test_fast_probe_precedes_input_and_needs_no_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'frame.jpg'
+
+            def render(args, timeout):
+                self.assertLess(args.index('-probesize'), args.index('-i'))
+                self.assertEqual(args[args.index('-probesize') + 1], '262144')
+                self.assertLessEqual(timeout, 10)
+                Image.new('RGB', (16, 16), 'blue').save(output)
+
+            with patch.object(vthumb, 'run_process', side_effect=render) as run:
+                self.assertTrue(vthumb.extract_one_frame('source', 12, output, 20))
+            run.assert_called_once()
+
+    def test_fast_error_timeout_and_empty_output_fall_back_at_same_timestamp(self):
+        for failure in ('error', 'timeout', 'empty'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / 'frame.jpg'
+                calls = []
+
+                def render(args, timeout):
+                    calls.append(args)
+                    if len(calls) == 1:
+                        output.write_bytes(b'partial')
+                        if failure == 'error':
+                            raise subprocess.CalledProcessError(1, args)
+                        if failure == 'timeout':
+                            raise subprocess.TimeoutExpired(args, timeout)
+                        return
+                    self.assertNotIn('-probesize', args)
+                    self.assertFalse(output.exists())
+                    self.assertLessEqual(timeout, 20)
+                    self.assertEqual(args[args.index('-ss') + 1], '12.000')
+                    Image.new('RGB', (16, 16), 'blue').save(output)
+
+                with patch.object(vthumb, 'run_process', side_effect=render):
+                    self.assertTrue(vthumb.extract_one_frame('source', 12, output, 20))
+                self.assertEqual(len(calls), 2)
+
+    def test_fast_timeout_does_not_extend_total_frame_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'frame.jpg'
+            with patch.object(vthumb, 'perf_counter', side_effect=[100, 100, 121]), \
+                    patch.object(vthumb, 'run_process', side_effect=subprocess.TimeoutExpired('ffmpeg', 10)) as run:
+                self.assertFalse(vthumb.extract_one_frame('source', 12, output, 20))
+            run.assert_called_once()
 
 
 class FirstFrameProbeTests(unittest.TestCase):
@@ -77,6 +127,38 @@ class FirstFrameProbeTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg')
 class StoryboardRendererTests(unittest.IsolatedAsyncioTestCase):
+    async def test_frames_only_keeps_static_tiles_without_retries_or_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / 'static.mp4'
+            output = root / 'sheet.jpg'
+            await asyncio.to_thread(subprocess.run, [
+                'ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
+                '-i', 'color=blue:size=640x360:rate=12:duration=2',
+                '-c:v', 'mpeg4', '-movflags', '+faststart', str(fixture),
+            ], check=True, capture_output=True)
+            with patch.object(vthumb, 'run_process', wraps=vthumb.run_process) as run, \
+                    patch.object(vthumb, 'load_font', side_effect=AssertionError('text is disabled')):
+                await asyncio.to_thread(
+                    vthumb.create_contact_sheet,
+                    SourceInfo(str(fixture), fixture.name, fixture.stat().st_size), output,
+                    count=4, cols=2, width=640, timeout=15, theme=vthumb.THEME_FRAMES_ONLY,
+                )
+            commands = [call.args[0] for call in run.call_args_list if call.args[0][0] == 'ffmpeg']
+            self.assertEqual(len(commands), 4)
+            for args in commands:
+                self.assertEqual(args[args.index('-vf') + 1], "scale='min(iw,306)':-2")
+            with Image.open(output) as image:
+                self.assertEqual(image.format, 'JPEG')
+                self.assertEqual(image.width, 640)
+                # All four positions remain present even for an entirely static video.
+                for x in (image.width // 4, image.width * 3 // 4):
+                    for y in (image.height // 4, image.height * 3 // 4):
+                        red, green, blue = image.convert('RGB').getpixel((x, y))
+                        self.assertGreater(blue, 220)
+                        self.assertLess(red, 25)
+                        self.assertLess(green, 25)
+
     async def test_first_frame_fits_480_in_both_orientations_without_upscaling(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -139,6 +221,16 @@ class StoryboardRendererTests(unittest.IsolatedAsyncioTestCase):
                 with Image.open(result.path) as image:
                     self.assertEqual(image.format, 'PNG')
                     self.assertEqual(image.width, 640)
+                jpeg = await service.generate_from_storage(
+                    -100, 5, file_unique_id='synthetic', count=4, cols=2, width=640, theme='frames_only',
+                )
+                self.assertEqual(jpeg.path.suffix, '.jpg')
+                with Image.open(jpeg.path) as image:
+                    self.assertEqual(image.format, 'JPEG')
+                cached_jpeg = await service.get_cached_result(
+                    file_unique_id='synthetic', count=4, cols=2, width=640, theme='frames_only',
+                )
+                self.assertEqual(cached_jpeg.path, jpeg.path)
                 self.assertGreater(result.fetched_bytes, 0)
                 self.assertTrue(offsets)
                 first = await service.generate_from_storage(

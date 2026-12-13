@@ -71,7 +71,11 @@ from media_storyboard.mtproto_range import FetchBudgetExceeded
 from media_storyboard.service import StorageMessageNotFoundError, SUPPORTED_VIDEO_EXTENSIONS
 from utils.user_manager import UserManager
 
-logger = logging.getLogger(__name__)
+from media_storyboard.timing import get_logger, stage_timer, log_telegram_timing
+from utils.telegram_gate import capture_telegram_timing
+from media_storyboard.image_output import jpeg_quality
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -194,7 +198,7 @@ async def create_and_send_storyboard(
     count: int = 16,
     cols: int = 4,
     width: int = 1920,
-    theme: str = "potplayer",
+    theme: str = "frames_only",
     lang: str = "zh",
     watermark: str = "",
     force_refresh: bool = False,
@@ -313,7 +317,7 @@ class AirportBotApiSender:
     @staticmethod
     def _encode_jpeg(photo_path: Path) -> bytes:
         with Image.open(photo_path) as image, BytesIO() as buffer:
-            image.convert("RGB").save(buffer, format="JPEG", quality=85)
+            image.convert("RGB").save(buffer, format="JPEG", quality=jpeg_quality(), subsampling=2)
             return buffer.getvalue()
 
     async def send_storyboard_photo(self, *, bot_id, chat_id, photo_path, caption, as_jpeg=False):
@@ -323,9 +327,11 @@ class AirportBotApiSender:
             raise FileNotFoundError("Storyboard PNG is unavailable")
         photo_path = Path(photo_path)
         source_bytes = photo_path.stat().st_size
-        if as_jpeg:
+        cached_jpeg = photo_path.suffix.lower() in {".jpg", ".jpeg"}
+        if as_jpeg and not cached_jpeg:
             started = perf_counter()
-            data = await asyncio.to_thread(self._encode_jpeg, photo_path)
+            with stage_timer("JPEG编码", bot_id=bot_id, chat_id=chat_id):
+                data = await asyncio.to_thread(self._encode_jpeg, photo_path)
             convert_s = perf_counter() - started
             upload_bytes = len(data)
             photo = BufferedInputFile(data, filename="storyboard.jpg")
@@ -334,14 +340,16 @@ class AirportBotApiSender:
             upload_bytes = source_bytes
             photo = FSInputFile(photo_path)
         logger.debug(f"[STORYBOARD] 🖼 图片上传准备 bot_id={bot_id} chat_id={chat_id} "
-              f"format={'JPEG' if as_jpeg else 'PNG'} source_bytes={source_bytes} "
+              f"format={'JPEG' if as_jpeg or cached_jpeg else 'PNG'} source_bytes={source_bytes} "
               f"upload_bytes={upload_bytes} convert_s={convert_s:.3f}")
-        return await self.telegram_call(
-            "send storyboard photo",
-            lambda: self.bot.send_photo(
-                chat_id=chat_id, photo=photo, caption=caption,
-            ),
-        )
+        with stage_timer("上传图片", bot_id=bot_id, chat_id=chat_id, upload_bytes=upload_bytes), \
+                capture_telegram_timing(log_telegram_timing):
+            return await self.telegram_call(
+                "send storyboard photo",
+                lambda: self.bot.send_photo(
+                    chat_id=chat_id, photo=photo, caption=caption,
+                ),
+            )
 
 
 class StoryboardIntegration:
@@ -441,12 +449,53 @@ class StoryboardIntegration:
         return task
 
     @staticmethod
+    def _video_options(file_unique_id: str, first_frame_only: bool = False) -> dict:
+        return dict(file_unique_id=file_unique_id, count=1 if first_frame_only else 4,
+                    cols=1 if first_frame_only else 2, width=480 if first_frame_only else 1280,
+                    theme="frames_only", first_frame_only=first_frame_only)
+
+    async def wait_for_video_preview(self, *, bot_id: int, chat_id: int,
+                                     file_unique_id: str, timeout: float = 60) -> GeneratedVideoPreview | None:
+        """Find this video's cached image or await its existing background job.
+
+        The timeout only limits this waiter; generation continues into the disk
+        cache. No new video copy or generation is started from the intro handler.
+        """
+        service = self.service
+        if service is None or not file_unique_id:
+            return None
+
+        async def lookup():
+            task = self._video_tasks.get((bot_id, chat_id, file_unique_id, False, False))
+            cached = await service.get_cached_result(**self._video_options(file_unique_id))
+            if cached is not None:
+                return GeneratedVideoPreview(message=None, path=cached.path)
+            if task is None:
+                return None
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.cancelled() and not asyncio.current_task().cancelling():
+                    return None
+                raise
+
+        try:
+            with stage_timer("等待投稿分镜", file_unique_id=file_unique_id, timeout_s=timeout):
+                return await asyncio.wait_for(lookup(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.info("[STORYBOARD] 投稿等待超时 file_unique_id=%s timeout_s=%s", file_unique_id, timeout)
+            return None
+
+    @staticmethod
     def _log_video_status(status: str, *, bot_id: int, chat_id: int,
                             file_unique_id: str, first_frame_only: bool, **details: Any) -> None:
-        """Record diagnostic stages only when DEBUG logging is enabled."""
+        """Keep lifecycle milestones at INFO and detailed diagnostics at DEBUG."""
         mode = "首帧" if first_frame_only else "分镜"
         extra = " ".join(f"{key}={value}" for key, value in details.items())
-        logger.debug(f"[STORYBOARD] {status} bot_id={bot_id} chat_id={chat_id} "
+        important = any(word in status for word in (
+            "已加入队列", "正在生成预览", "命中缓存", "正在发送预览", "耗时汇总", "失败", "异常", "取消", "服务未就绪",
+        ))
+        logger.log(logging.INFO if important else logging.DEBUG, f"[STORYBOARD] {status} bot_id={bot_id} chat_id={chat_id} "
               f"file_unique_id={file_unique_id} mode={mode} {extra}".rstrip())
 
     async def _send_received_video(self, message, *, bot, telegram_call, file_unique_id,
@@ -459,75 +508,80 @@ class StoryboardIntegration:
         timings = {}
         outcome = "失败"
         try:
-            # Serialize source copies too, avoiding a burst of Bot -> Userbot sends.
-            async with self._incoming_slot:
-                timings["queue_s"] = f"{perf_counter() - enqueued_at:.3f}"
-                self._log_video_status("▶ 开始执行", **context, **timings)
-                stage = "检查缓存"
+            timings["queue_s"] = "0.000"
+            stage = "检查缓存"
+            stage_started = perf_counter()
+            self._log_video_status("🔎 检查缓存", **context)
+            service, userbot = self.service, self.userbot
+            if service is None or userbot is None or not userbot.user_id:
+                raise MediaNotReadyError("Existing userbot is unavailable")
+            options = self._video_options(file_unique_id, first_frame_only)
+            result = await service.get_cached_result(**options)
+            timings["cache_s"] = f"{perf_counter() - stage_started:.3f}"
+            self._log_video_status("🔎 缓存查询完成", **context, elapsed_s=timings["cache_s"])
+            if result is None:
+                stage = "等待生成队列"
                 stage_started = perf_counter()
-                self._log_video_status("🔎 检查缓存", **context)
-                service, userbot = self.service, self.userbot
-                if service is None or userbot is None or not userbot.user_id:
-                    raise MediaNotReadyError("Existing userbot is unavailable")
-                options = dict(file_unique_id=file_unique_id, count=1 if first_frame_only else 4,
-                               cols=1 if first_frame_only else 2, width=480 if first_frame_only else 1280,
-                               first_frame_only=first_frame_only)
-                result = await service.get_cached_result(**options)
-                timings["cache_s"] = f"{perf_counter() - stage_started:.3f}"
-                self._log_video_status("🔎 缓存查询完成", **context, elapsed_s=timings["cache_s"])
-                if result is None:
-                    stage = "复制源视频"
-                    stage_started = perf_counter()
-                    self._log_video_status("📤 复制源视频", **context)
-                    tag = "storyboard:" + secrets.token_urlsafe(18)
-                    async with userbot.observe_bot_upload(bot.id, tag, None) as receipt:
-                        sender = bot.send_document if as_document else bot.send_video
-                        media_field = "document" if as_document else "video"
-                        await telegram_call(
-                            "copy storyboard source to existing userbot",
-                            lambda: sender(chat_id=userbot.user_id, caption=tag, **{media_field: file_id}),
-                        )
-                        timings["copy_s"] = f"{perf_counter() - stage_started:.3f}"
-                        self._log_video_status("📤 视频复制完成", **context, elapsed_s=timings["copy_s"])
-                        stage = "等待回执"
+                self._log_video_status("⏳ 等待生成队列", **context)
+                async with self._incoming_slot:
+                    timings["queue_s"] = f"{perf_counter() - stage_started:.3f}"
+                    self._log_video_status("▶ 开始生成", **context, **timings)
+                    # A preceding task for another recipient may have populated the cache.
+                    result = await service.get_cached_result(**options)
+                    if result is None:
+                        stage = "复制源视频"
                         stage_started = perf_counter()
-                        self._log_video_status("⏳ 等待回执", **context, timeout=receipt_timeout)
-                        chat_id, message_id = await asyncio.wait_for(
-                            asyncio.shield(receipt), timeout=receipt_timeout,
-                        )
-                        timings["receipt_s"] = f"{perf_counter() - stage_started:.3f}"
-                    self._log_video_status("📥 已收到回执", **context,
-                                             storage_chat_id=chat_id, storage_message_id=message_id,
-                                             elapsed_s=timings["receipt_s"])
-                    stage = "生成预览"
-                    stage_started = perf_counter()
-                    self._log_video_status("🎞 正在生成预览", **context)
-                    result = await service.generate_from_storage(chat_id, message_id, **options)
-                    timings["render_s"] = f"{perf_counter() - stage_started:.3f}"
-                    self._log_video_status("✅ 预览已就绪", **context,
-                                             cache_hit=result.cache_hit, fetched_bytes=result.fetched_bytes,
-                                             elapsed_s=timings["render_s"])
-                else:
-                    self._log_video_status("💾 命中缓存", **context)
-                if not send_preview:
-                    outcome = "成功"
-                    return GeneratedVideoPreview(message=None, path=result.path)
-                stage = "发送预览"
-                stage_started = perf_counter()
-                self._log_video_status("📨 正在发送预览", **context)
+                        self._log_video_status("📤 复制源视频", **context)
+                        tag = "storyboard:" + secrets.token_urlsafe(18)
+                        async with userbot.observe_bot_upload(bot.id, tag, None) as receipt:
+                            sender = bot.send_document if as_document else bot.send_video
+                            media_field = "document" if as_document else "video"
+                            await telegram_call(
+                                "copy storyboard source to existing userbot",
+                                lambda: sender(chat_id=userbot.user_id, caption=tag, **{media_field: file_id}),
+                            )
+                            timings["copy_s"] = f"{perf_counter() - stage_started:.3f}"
+                            self._log_video_status("📤 视频复制完成", **context, elapsed_s=timings["copy_s"])
+                            stage = "等待回执"
+                            stage_started = perf_counter()
+                            self._log_video_status("⏳ 等待回执", **context, timeout=receipt_timeout)
+                            chat_id, message_id = await asyncio.wait_for(
+                                asyncio.shield(receipt), timeout=receipt_timeout,
+                            )
+                            timings["receipt_s"] = f"{perf_counter() - stage_started:.3f}"
+                        self._log_video_status("📥 已收到回执", **context,
+                                                 storage_chat_id=chat_id, storage_message_id=message_id,
+                                                 elapsed_s=timings["receipt_s"])
+                        stage = "生成预览"
+                        stage_started = perf_counter()
+                        self._log_video_status("🎞 正在生成预览", **context)
+                        result = await service.generate_from_storage(chat_id, message_id, **options)
+                        timings["render_s"] = f"{perf_counter() - stage_started:.3f}"
+                        self._log_video_status("✅ 预览已就绪", **context,
+                                                 cache_hit=result.cache_hit, fetched_bytes=result.fetched_bytes,
+                                                 elapsed_s=timings["render_s"])
+            else:
+                self._log_video_status("💾 命中缓存，跳过生成队列", **context)
+            if not send_preview:
+                outcome = "成功"
+                return GeneratedVideoPreview(message=None, path=result.path)
+            stage = "发送预览"
+            stage_started = perf_counter()
+            self._log_video_status("📨 正在发送预览", **context)
+            with stage_timer("发送预览", file_unique_id=file_unique_id):
                 sent_preview = await AirportBotApiSender(bot, telegram_call).send_storyboard_photo(
                     bot_id=bot.id, chat_id=message.chat.id, photo_path=result.path,
                     caption="🖼 视频首帧预览" if first_frame_only else "🎞 视频分镜预览",
-                    as_jpeg=first_frame_only,
+                    as_jpeg=True,
                 )
-                timings["send_s"] = f"{perf_counter() - stage_started:.3f}"
-                outcome = "成功"
-                self._log_video_status("✅ 预览已送达", **context,
-                                         cache_hit=result.cache_hit, fetched_bytes=result.fetched_bytes,
-                                         elapsed_s=timings["send_s"])
-                logger.info("Automatic storyboard delivered: cache_hit=%s fetched_bytes=%s",
-                            result.cache_hit, result.fetched_bytes)
-                return GeneratedVideoPreview(message=sent_preview, path=result.path)
+            timings["send_s"] = f"{perf_counter() - stage_started:.3f}"
+            outcome = "成功"
+            self._log_video_status("✅ 预览已送达", **context,
+                                     cache_hit=result.cache_hit, fetched_bytes=result.fetched_bytes,
+                                     elapsed_s=timings["send_s"])
+            logger.debug("Automatic storyboard delivered: cache_hit=%s fetched_bytes=%s",
+                        result.cache_hit, result.fetched_bytes)
+            return GeneratedVideoPreview(message=sent_preview, path=result.path)
         except asyncio.CancelledError:
             outcome = "取消"
             raise

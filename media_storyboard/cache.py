@@ -1,5 +1,5 @@
 """
-Persistent cache for completed storyboard PNG files.
+Persistent cache for completed storyboard JPEG and PNG files.
 
 This cache stores only generated contact sheets. Telegram source chunks
 remain managed by VThumb's MTProtoRangeServer.
@@ -22,16 +22,18 @@ import uuid
 
 from pathlib import Path
 
+from .image_output import jpeg_quality
+
 logger = logging.getLogger(__name__)
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 class StoryboardCache:
-    """Filesystem-backed LRU cache for rendered storyboard PNGs."""
+    """Filesystem-backed LRU cache for rendered JPEG and PNG storyboards."""
 
     # Increment this whenever rendering semantics change.
-    VERSION = 3
+    VERSION = 4
 
     def __init__(
         self,
@@ -73,6 +75,8 @@ class StoryboardCache:
             "lang": lang,
             "watermark": watermark,
         }
+        if theme == "frames_only" and not first_frame_only:
+            payload.update(image_format="jpeg", jpeg_quality=jpeg_quality())
         if first_frame_only:
             payload.update(first_frame_only=True, count=1, cols=1,
                            width=min(int(width), 480), first_frame_renderer=2)
@@ -84,10 +88,10 @@ class StoryboardCache:
         ).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
-    def _path(self, key: str) -> Path:
+    def _path(self, key: str, suffix: str = ".png") -> Path:
         if not re.fullmatch(r"[a-f0-9]{64}", key):
             raise ValueError("Invalid storyboard cache key")
-        return self.root / key[:2] / f"{key}.png"
+        return self.root / key[:2] / f"{key}{suffix}"
 
     @staticmethod
     def _is_valid_png(path: Path) -> bool:
@@ -97,49 +101,48 @@ class StoryboardCache:
         except OSError:
             return False
 
+    @staticmethod
+    def _image_suffix(path: Path) -> str | None:
+        with path.open("rb") as stream:
+            signature = stream.read(8)
+        if signature == _PNG_SIGNATURE:
+            return ".png"
+        if signature.startswith(b"\xff\xd8\xff"):
+            return ".jpg"
+        return None
+
     def get(self, key: str) -> Path | None:
-        """Return a valid cached PNG, or None on a cache miss."""
-        path = self._path(key)
-
+        """Read a JPEG or PNG cache entry without decoding the full image."""
         with self._lock:
-            try:
-                stat = path.stat()
-                if not path.is_file() or stat.st_size <= len(_PNG_SIGNATURE):
-                    return None
-
-                if not self._is_valid_png(path):
-                    logger.warning("Removing invalid storyboard PNG: %s", path)
-                    path.unlink(missing_ok=True)
-                    return None
-
-                # Touch access time for LRU eviction.
-                os.utime(path, None)
-                return path
-
-            except FileNotFoundError:
-                return None
-            except OSError:
-                logger.warning(
-                    "Storyboard cache read failed: %s",
-                    key,
-                    exc_info=True,
-                )
-                return None
+            for suffix in (".jpg", ".png"):
+                path = self._path(key, suffix)
+                try:
+                    if not path.is_file():
+                        continue
+                    if path.stat().st_size <= 8 or self._image_suffix(path) != suffix:
+                        path.unlink(missing_ok=True)
+                        continue
+                    os.utime(path, None)
+                    return path
+                except OSError:
+                    continue
+        return None
 
     def put(self, key: str, source: str | Path) -> Path:
-        """Atomically copy a valid PNG into the persistent cache."""
+        """Atomically copy a valid JPEG or PNG into the persistent cache."""
         source = Path(source)
         if not source.is_file():
             raise FileNotFoundError(source)
 
         source_size = source.stat().st_size
         if source_size <= len(_PNG_SIGNATURE):
-            raise ValueError("Empty or invalid storyboard PNG")
+            raise ValueError("Empty or invalid storyboard image")
 
-        if not self._is_valid_png(source):
-            raise ValueError("Storyboard output is not a PNG file")
+        suffix = self._image_suffix(source)
+        if suffix is None:
+            raise ValueError("Storyboard output is not a JPEG or PNG file")
 
-        target = self._path(key)
+        target = self._path(key, suffix)
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = target.with_name(
             f".{target.name}.{uuid.uuid4().hex}.tmp"
@@ -175,14 +178,17 @@ class StoryboardCache:
 
     def delete(self, key: str) -> bool:
         """Delete one cached storyboard."""
-        path = self._path(key)
+        removed = False
         with self._lock:
-            try:
-                path.unlink()
-                self._remove_empty_parent(path.parent)
-                return True
-            except FileNotFoundError:
-                return False
+            for suffix in (".jpg", ".png"):
+                path = self._path(key, suffix)
+                try:
+                    path.unlink()
+                    self._remove_empty_parent(path.parent)
+                    removed = True
+                except FileNotFoundError:
+                    pass
+        return removed
 
     def _remove_empty_parent(self, directory: Path) -> None:
         try:
@@ -191,7 +197,7 @@ class StoryboardCache:
             pass
 
     def _prune_locked(self, protect: Path | None = None) -> int:
-        """Evict least-recently-used PNGs until under the configured limit.
+        """Evict least-recently-used images until under the configured limit.
 
         A single newly written file larger than max_bytes is retained rather
         than returning a path that disappears before the caller can use it.
@@ -203,7 +209,7 @@ class StoryboardCache:
         entries: list[tuple[int, int, Path]] = []
         total_bytes = 0
 
-        for path in self.root.rglob("*.png"):
+        for path in (path for path in self.root.rglob("*") if path.suffix in {".jpg", ".png"}):
             try:
                 stat = path.stat()
                 if not path.is_file():
@@ -246,10 +252,10 @@ class StoryboardCache:
             return self._prune_locked()
 
     def total_size(self) -> int:
-        """Return total bytes occupied by cached PNG files."""
+        """Return total bytes occupied by cached images."""
         total = 0
         with self._lock:
-            for path in self.root.rglob("*.png"):
+            for path in (path for path in self.root.rglob("*") if path.suffix in {".jpg", ".png"}):
                 try:
                     if path.is_file():
                         total += path.stat().st_size

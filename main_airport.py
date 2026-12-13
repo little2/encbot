@@ -161,6 +161,7 @@ BACKUP_BOT_NAME = None  #用于接收
 
 SWITCHBOT_TOKEN = SharedConfig.get("switch_bot_token", "")
 X_MAN_BOT_ID = SharedConfig.get("x_man_bot_id", 0)
+X_MAN_BOT_ID2 = SharedConfig.get("x_man_bot_id2", 0)
 KEY_MAN_ID = SharedConfig.get("key_man_id", 0)
 
 TERMINAL_ID = SharedConfig.get("id", "")
@@ -455,6 +456,8 @@ X_MAN_REQUEST_LOCK = asyncio.Lock()
 X_MAN_PENDING_REPLY: asyncio.Future[str] | None = None
 X_MAN_PENDING_REQUEST_MESSAGE_ID: int | None = None
 X_MAN_PENDING_FILE_UNIQUE_ID: str | None = None
+X_MAN_PENDING_BOT_ID: int | None = None
+X_MAN_REPLY_MESSAGE_ID: int | None = None
 X_MAN_REPLY_TIMEOUT_SECONDS = 45
 BACKUP_MAN_PENDING_REPLY: asyncio.Future[str] | None = None
 BACKUP_MAN_PENDING_FILE_UNIQUE_ID: str | None = None
@@ -1580,9 +1583,12 @@ async def _wait_for_x_man_reply_with_bot(
 	active_bot: Bot,
 	request_message_id: int,
 	file_unique_id: str,
+	x_man_bot_id: int | None = None,
 ) -> str | None:
 	"""Poll a dynamically selected bot until X_MAN replies to this request."""
-	x_man_bot_id = int(SharedConfig.get("x_man_bot_id", 0) or 0)
+	global X_MAN_REPLY_MESSAGE_ID
+	if x_man_bot_id is None:
+		x_man_bot_id = int(SharedConfig.get("x_man_bot_id", 0) or 0)
 	async for message in _runway_messages(active_bot, X_MAN_REPLY_TIMEOUT_SECONDS):
 		if message is None or message.from_user is None:
 			continue
@@ -1599,6 +1605,7 @@ async def _wait_for_x_man_reply_with_bot(
 		reply_file_id = _get_x_man_reply_file_id(message, file_unique_id)
 		if reply_file_id is None:
 			continue
+		X_MAN_REPLY_MESSAGE_ID = getattr(message, "message_id", None)
 		return reply_file_id if reply_file_id != "na" else None
 
 
@@ -1621,48 +1628,62 @@ async def _request_x_man(
 ) -> str | None:
 	global X_MAN_PENDING_REPLY
 	global X_MAN_PENDING_REQUEST_MESSAGE_ID, X_MAN_PENDING_FILE_UNIQUE_ID
+	global X_MAN_PENDING_BOT_ID, X_MAN_REPLY_MESSAGE_ID
 
 	active_bot = sending_bot if sending_bot is not None else bot
-	x_man_bot_id = int(SharedConfig.get("x_man_bot_id", 0) or 0)
-	if x_man_bot_id <= 0:
-		print("[X_MAN] x_man_bot_id is not configured", flush=True)
+	primary_id = int(SharedConfig.get("x_man_bot_id", 0) or 0)
+	preferred_id = int(SharedConfig.get("x_man_bot_id2", 0) or 0)
+	targets = list(dict.fromkeys(target for target in (preferred_id, primary_id) if target > 0))
+	if not targets:
+		print("[X_MAN] no X_MAN bot is configured", flush=True)
 		return None
 
 	async with X_MAN_REQUEST_LOCK:
-		loop = asyncio.get_running_loop()
-		pending_reply: asyncio.Future[str] = loop.create_future()
-		X_MAN_PENDING_REPLY = pending_reply if active_bot is bot else None
-		X_MAN_PENDING_FILE_UNIQUE_ID = file_unique_id
-		try:
-			request_message = await active_bot.send_message(x_man_bot_id, file_unique_id)
-			X_MAN_PENDING_REQUEST_MESSAGE_ID = request_message.message_id
+		preferred_failed = False
+		for target_id in targets:
+			pending_reply = asyncio.get_running_loop().create_future()
+			X_MAN_PENDING_REPLY = pending_reply if active_bot is bot else None
+			X_MAN_PENDING_FILE_UNIQUE_ID = file_unique_id
+			X_MAN_PENDING_REQUEST_MESSAGE_ID = None
+			X_MAN_PENDING_BOT_ID = target_id
+			X_MAN_REPLY_MESSAGE_ID = None
+			reply_file_id = None
 			try:
+				request_message = await active_bot.send_message(target_id, file_unique_id)
+				X_MAN_PENDING_REQUEST_MESSAGE_ID = request_message.message_id
 				if active_bot is bot:
-					reply_file_id = await asyncio.wait_for(
-						pending_reply,
-						timeout=X_MAN_REPLY_TIMEOUT_SECONDS,
-					)
+					reply_file_id = await asyncio.wait_for(pending_reply, timeout=X_MAN_REPLY_TIMEOUT_SECONDS)
 				else:
 					reply_file_id = await _wait_for_x_man_reply_with_bot(
-						active_bot,
-						request_message.message_id,
-						file_unique_id,
+						active_bot, request_message.message_id, file_unique_id, target_id,
 					)
+
+				# 若第二个失败、原机器人成功，会额外将收到的媒体转发给 x_man_bot_id2
+				if reply_file_id and reply_file_id != "na":
+					if preferred_failed and target_id == primary_id and X_MAN_REPLY_MESSAGE_ID is not None:
+						try:
+							await asyncio.wait_for(active_bot.forward_message(
+								chat_id=preferred_id, from_chat_id=target_id,
+								message_id=X_MAN_REPLY_MESSAGE_ID,
+							), timeout=30)
+						except Exception as exc:
+							print(f"[X_MAN] media backfill to {preferred_id} failed: {exc}", flush=True)
+					return reply_file_id
 			except TimeoutError:
-				print(
-					f"[X_MAN] reply timed out for file_unique_id={file_unique_id}",
-					flush=True,
-				)
-				return None
-		except Exception as exc:
-			print(f"[X_MAN] request failed: {exc}", flush=True)
-			return None
-		finally:
-			if active_bot is not bot or X_MAN_PENDING_REPLY is pending_reply:
+				print(f"[X_MAN] reply timed out: bot={target_id} file_unique_id={file_unique_id}", flush=True)
+			except Exception as exc:
+				print(f"[X_MAN] request to {target_id} failed: {exc}", flush=True)
+			finally:
 				X_MAN_PENDING_REPLY = None
 				X_MAN_PENDING_REQUEST_MESSAGE_ID = None
 				X_MAN_PENDING_FILE_UNIQUE_ID = None
-		return reply_file_id if reply_file_id and reply_file_id != "na" else None
+				X_MAN_PENDING_BOT_ID = None
+				X_MAN_REPLY_MESSAGE_ID = None
+				if not pending_reply.done():
+					pending_reply.cancel()
+			if target_id == preferred_id:
+				preferred_failed = True
+	return None
 
 
 async def _forward_userbot_media(
@@ -7334,7 +7355,8 @@ class XManReplyFilter(BaseFilter):
 		if not message.from_user:
 			return False
 		x_man_bot_id = int(SharedConfig.get("x_man_bot_id", 0) or 0)
-		return x_man_bot_id > 0 and int(message.from_user.id) == x_man_bot_id
+		x_man_bot_id2 = int(SharedConfig.get("x_man_bot_id2", 0) or 0)
+		return int(message.from_user.id) in {target for target in (x_man_bot_id, x_man_bot_id2) if target > 0}
 
 
 def _get_x_man_reply_file_id(message: Message, expected_uid: str | None = None) -> str | None:
@@ -7353,6 +7375,12 @@ def _get_x_man_reply_file_id(message: Message, expected_uid: str | None = None) 
 
 @dp.message(F.chat.type == "private", XManReplyFilter())
 async def on_x_man_reply(message: Message) -> None:
+	global X_MAN_REPLY_MESSAGE_ID
+	pending_bot_id = globals().get("X_MAN_PENDING_BOT_ID")
+	if pending_bot_id is not None and (
+		message.from_user is None or int(message.from_user.id) != pending_bot_id
+	):
+		return
 	pending_reply = X_MAN_PENDING_REPLY
 	pending_file_unique_id = X_MAN_PENDING_FILE_UNIQUE_ID
 	if (
@@ -7388,6 +7416,7 @@ async def on_x_man_reply(message: Message) -> None:
 
 	reply_id = _get_x_man_reply_file_id(message, pending_file_unique_id)
 	if reply_id is not None:
+		X_MAN_REPLY_MESSAGE_ID = getattr(message, "message_id", None)
 		pending_reply.set_result(reply_id)
 
 
@@ -9294,6 +9323,9 @@ async def say_hello_to_x_man(bot_name):
 		)
 		try:
 			await switchbot.send_message(X_MAN_BOT_ID, f"|_kick_|@{bot_name}")
+			if X_MAN_BOT_ID2 !=0:
+				await switchbot.send_message(X_MAN_BOT_ID2, f"|_kick_|@{bot_name}")
+			
 			print("✅ Sent hello to X-Man bot", flush=True)
 		except Exception as exc:
 			print(f"❌ Failed to send hello to X-Man bot: {exc}", flush=True)

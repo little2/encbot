@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
+from PIL import Image
+from media_storyboard.image_output import is_mostly_uniform_image
 from utils.emoji_utils import EmojiUtils
 
 
@@ -21,6 +23,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
             "_prepare_queued_media_thumbnail", "_wait_for_pending_thumbnails",
             "_process_queued_media",
             "_prepare_document_storyboard_preview",
+            "_is_usable_media_thumbnail",
         }
         nodes = [node for node in tree.body if isinstance(
             node, (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -33,6 +36,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
 
         self.ns = {
             "Message": object, "Any": object, "asyncio": asyncio,
+            "BytesIO": io.BytesIO, "is_mostly_uniform_image": is_mostly_uniform_image,
             "logging": logging, "__name__": "airport-caption-test",
             "MediaForwardTask": MediaForwardTask,
             "EmojiUtils": EmojiUtils,
@@ -55,7 +59,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
                 "thumb_file_id": f"thumb-{file_id}",
             },
             "_extract_media_metadata": lambda message, file_type: {"duration": 10},
-            "_prepare_thumbnail": AsyncMock(return_value=("phash", b"thumb")),
+            "_prepare_thumbnail": AsyncMock(return_value=("phash", self.thumbnail_bytes())),
             "_process_thumbnail": Mock(return_value=("cover-phash", b"cover-jpeg")),
             "_preview_cache_set": Mock(), "PREVIEW_STYLE_ORIGINAL": "original",
             "_enqueue_media_forward": Mock(),
@@ -65,6 +69,15 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
             "_build_controls_keyboard": AsyncMock(return_value=None),
         }
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), self.ns)
+
+    @staticmethod
+    def thumbnail_bytes(uniform=False):
+        image = Image.new('RGB', (64, 64), 'black')
+        if not uniform:
+            image.paste('white', (0, 0, 32, 64))
+        output = io.BytesIO()
+        image.save(output, 'PNG')
+        return output.getvalue()
 
     def message(self, caption, message_id=1):
         return SimpleNamespace(
@@ -108,11 +121,17 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
         self.ns['_extract_media_info'] = lambda _: ('document', 'original-video')
         self.ns['_extract_preview_info'] = lambda *args: {'thumb_file_id': '', 'preview_file_id': ''}
         generated = asyncio.get_running_loop().create_future()
-        self.ns['storyboard_integration'].enqueue_video.return_value = generated
+        enqueue_started = asyncio.Event()
+
+        def enqueue(*args, **kwargs):
+            enqueue_started.set()
+            return generated
+
+        self.ns['storyboard_integration'].enqueue_video.side_effect = enqueue
         await self.upload(message)
         queued, session = await self.ns['MEDIA_QUEUE'].get()
         await self.ns['_process_queued_media'](queued, session)
-        await asyncio.sleep(0)
+        await asyncio.wait_for(enqueue_started.wait(), timeout=1)
         self.assertFalse(generated.done())
         self.ns['_enqueue_media_forward'].assert_not_called()
         self.ns['storyboard_integration'].enqueue_video.assert_called_once_with(
@@ -133,6 +152,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item['preview_file_id'], 'cover-id')
         self.assertEqual(item['thumb_file_unique_id'], 'cover-uid')
         self.assertEqual(item['thumb_phash'], 'cover-phash')
+        self.assertTrue(item['is_video'])
         self.ns['_process_thumbnail'].assert_called_once_with(b'local-frame')
         self.ns['_prepare_thumbnail'].assert_not_awaited()
         self.ns['_preview_cache_set'].assert_called_once_with(('cover-uid', 'original'), b'cover-jpeg')
@@ -174,8 +194,8 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item['thumb_file_id'], 'internal-cover-id')
         message.reply.assert_not_awaited()
 
-    async def test_image_or_document_with_thumbnail_does_not_generate_cover(self):
-        for mime, thumbnail in [('image/png', None), ('video/mp4', object())]:
+    async def test_image_document_does_not_generate_cover(self):
+        for mime, thumbnail in [('image/png', None), ('image/jpeg', object())]:
             with self.subTest(mime=mime):
                 message = self.message(None)
                 message.document = SimpleNamespace(mime_type=mime, thumbnail=thumbnail)
@@ -183,6 +203,71 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
                     message, {'file_type': 'document', 'file_unique_id': 'uid'},
                 ), ('', None))
         self.ns['storyboard_integration'].enqueue_video.assert_not_called()
+
+    async def test_video_and_document_with_existing_thumbnail_can_generate_replacement(self):
+        for file_type in ('video', 'document'):
+            with self.subTest(file_type=file_type), tempfile.TemporaryDirectory() as directory:
+                message = self.message(None)
+                media = SimpleNamespace(mime_type='video/mp4', thumbnail=object())
+                message.document = media if file_type == 'document' else None
+                message.video = media if file_type == 'video' else None
+                generated = asyncio.get_running_loop().create_future()
+                path = Path(directory) / 'preview.png'
+                path.write_bytes(b'local-frame')
+                generated.set_result(SimpleNamespace(path=path, message=SimpleNamespace(photo=[
+                    SimpleNamespace(file_id='new-cover', file_unique_id='new-cover-uid'),
+                ])))
+                self.ns['storyboard_integration'].enqueue_video.return_value = generated
+                item = dict(file_type=file_type, file_unique_id='uid', file_id='original')
+                result = await self.ns['_prepare_document_storyboard_preview'](message, item)
+                self.assertEqual(result, ('cover-phash', b'cover-jpeg'))
+                self.assertEqual(item['preview_file_id'], 'new-cover')
+                self.assertEqual(item['file_id'], 'original')
+
+    async def test_unusable_thumbnail_triggers_replacement_and_clears_old_ids(self):
+        for content in (None, b'', b'broken image', self.thumbnail_bytes(uniform=True)):
+            for file_type in ('video', 'document'):
+                with self.subTest(content=bool(content), file_type=file_type):
+                    message = self.message(None)
+                    item = dict(file_type=file_type, file_unique_id='uid', file_id='original',
+                                thumb_file_id='bad-cover', thumb_file_unique_id='bad-uid',
+                                preview_file_id='bad-cover', preview_unique_id='bad-uid')
+                    self.ns['_prepare_thumbnail'].return_value = ('bad-hash', content)
+                    replacement = AsyncMock(return_value=('replacement-hash', b'replacement-image'))
+                    self.ns['_prepare_document_storyboard_preview'] = replacement
+                    forward = self.ns['MediaForwardTask'](
+                        from_chat_id=123, message_id=1, file_id='original', file_type=file_type, file_unique_id='uid')
+                    await self.ns['_prepare_queued_media_thumbnail'](item, forward, 'bad-cover', message=message)
+                    replacement.assert_awaited_once_with(message, item)
+                    self.assertEqual(item['thumb_file_id'], '')
+                    self.assertEqual(item['preview_file_id'], '')
+                    self.assertEqual(item['thumb_phash'], 'replacement-hash')
+                    self.assertEqual(item['file_id'], 'original')
+                    self.assertEqual(self.ns['_enqueue_media_forward'].call_args.args[0].thumb_bytes, b'replacement-image')
+
+    async def test_valid_thumbnail_and_photo_do_not_trigger_video_extraction(self):
+        replacement = AsyncMock()
+        self.ns['_prepare_document_storyboard_preview'] = replacement
+        for file_type, content in [('video', self.thumbnail_bytes()), ('photo', self.thumbnail_bytes(uniform=True))]:
+            item = dict(file_type=file_type, file_unique_id='uid', thumb_file_id='existing')
+            self.ns['_prepare_thumbnail'].return_value = ('phash', content)
+            forward = self.ns['MediaForwardTask'](
+                from_chat_id=123, message_id=1, file_id='original', file_type=file_type, file_unique_id='uid')
+            await self.ns['_prepare_queued_media_thumbnail'](item, forward, 'existing', message=self.message(None))
+            self.assertEqual(item['thumb_file_id'], 'existing')
+            self.assertEqual(item['thumb_phash'], 'phash')
+        replacement.assert_not_awaited()
+
+    async def test_failed_replacement_does_not_restore_invalid_thumbnail(self):
+        self.ns['_prepare_thumbnail'].return_value = ('bad-hash', self.thumbnail_bytes(uniform=True))
+        self.ns['_prepare_document_storyboard_preview'] = AsyncMock(return_value=('', None))
+        item = dict(file_type='video', file_unique_id='uid', thumb_file_id='bad-cover', preview_file_id='bad-cover')
+        forward = self.ns['MediaForwardTask'](
+            from_chat_id=123, message_id=1, file_id='original', file_type='video', file_unique_id='uid')
+        await self.ns['_prepare_queued_media_thumbnail'](item, forward, 'bad-cover', message=self.message(None))
+        self.assertEqual(item['thumb_file_id'], '')
+        self.assertEqual(item['thumb_phash'], '')
+        self.assertIsNone(self.ns['_enqueue_media_forward'].call_args.args[0].thumb_bytes)
 
     async def test_unsupported_or_disabled_storyboard_leaves_preview_empty(self):
         message = self.message(None)
@@ -308,7 +393,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
         async def prepare_thumbnail(_file_id):
             thumbnail_started.set()
             await release_thumbnail.wait()
-            return "late-phash", b"late-thumb"
+            return "late-phash", self.thumbnail_bytes()
 
         self.ns["_prepare_thumbnail"].side_effect = prepare_thumbnail
         await self.ns["_process_queued_media"](queued_message, session)

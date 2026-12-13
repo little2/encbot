@@ -447,8 +447,39 @@ class StoryboardService:
 
     @staticmethod
     def _render_first_frame(source: SourceInfo, output_path: Path, *, width: int, timeout: int) -> Path:
-        """Decode time zero, preserving aspect ratio within 480 pixels without upscaling."""
-        args = ffmpeg_frame_args(source.url, output_path, input_ss=0)
+        """Try only seconds 15, 18 and 25, rejecting mostly uniform frames."""
+        timestamps = (15, 18, 25)
+        deadline = perf_counter() + timeout
+        for index, timestamp in enumerate(timestamps):
+            remaining = deadline - perf_counter()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("single-frame preview", timeout)
+            # Reserve time for later candidates if an earlier extraction stalls.
+            budget = remaining / (len(timestamps) - index)
+            output_path.unlink(missing_ok=True)
+            try:
+                StoryboardService._extract_preview_frame(
+                    source, output_path, width=width, timeout=budget, timestamp=timestamp,
+                )
+                if not StoryboardService._is_uniform_preview(output_path):
+                    return output_path
+                logger.debug("[STORYBOARD] 单帧画面近似单色 seek_s=%s", timestamp)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError, OSError) as exc:
+                logger.debug("[STORYBOARD] 单帧候选不可用 seek_s=%s error=%s", timestamp, type(exc).__name__)
+        output_path.unlink(missing_ok=True)
+        raise RuntimeError("No usable preview at 15, 18 or 25 seconds")
+
+    @staticmethod
+    def _is_uniform_preview(path: Path) -> bool:
+        """Reject frames with >=90% of pixels within 24 RGB levels of the median."""
+        from .image_output import is_mostly_uniform_image
+        return is_mostly_uniform_image(path)
+
+    @staticmethod
+    def _extract_preview_frame(source: SourceInfo, output_path: Path, *, width: int,
+                               timeout: float, timestamp: int) -> Path:
+        """Decode one candidate, preserving aspect ratio without upscaling."""
+        args = ffmpeg_frame_args(source.url, output_path, input_ss=timestamp)
         limit = min(width, 480)
         args[args.index("-vf") + 1] = (
             f"scale=w='min(iw,{limit})':h='min(ih,{limit})':force_original_aspect_ratio=decrease"
@@ -461,23 +492,25 @@ class StoryboardService:
         ] + args[input_index:]
         started = perf_counter()
         try:
-            with _stage_timer("首帧快速探测与抽取"):
+            with _stage_timer("单帧快速探测与抽取", seek_s=timestamp):
                 subprocess.run(fast_args, check=True, capture_output=True, timeout=min(10, timeout / 2))
             if not output_path.is_file() or output_path.stat().st_size == 0:
                 raise RuntimeError("Fast probe produced no frame")
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError) as exc:
             elapsed = perf_counter() - started
-            logger.info(f"[STORYBOARD] ⚡ 首帧快速探测 outcome=回退 error={type(exc).__name__} "
-                  f"elapsed_s={elapsed:.3f}")
+            logger.debug(f"[STORYBOARD] ⚡ 单帧快速探测 outcome=回退 error={type(exc).__name__} "
+                         f"seek_s={timestamp} elapsed_s={elapsed:.3f}")
             output_path.unlink(missing_ok=True)
             remaining = timeout - elapsed
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(args, timeout) from exc
-            with _stage_timer("首帧回退抽取"):
+            with _stage_timer("单帧回退抽取", seek_s=timestamp):
                 subprocess.run(args, check=True, capture_output=True, timeout=remaining)
+            if not output_path.is_file() or output_path.stat().st_size == 0:
+                raise RuntimeError(f"No frame available at {timestamp} seconds")
         else:
-            logger.debug(f"[STORYBOARD] ⚡ 首帧快速探测 outcome=成功 "
-                  f"elapsed_s={perf_counter() - started:.3f}")
+            logger.debug(f"[STORYBOARD] ⚡ 单帧快速探测 outcome=成功 seek_s={timestamp} "
+                         f"elapsed_s={perf_counter() - started:.3f}")
         return output_path
 
     async def _finish_range_reads(self, key: str):
@@ -515,7 +548,7 @@ class StoryboardService:
         The video is exposed to FFmpeg through VThumb's local HTTP Range
         server. This does not proactively download the complete source file.
         Small files may still be fully read if FFmpeg requests all their bytes.
-        first_frame_only emits a plain first-frame PNG instead of a contact sheet.
+        first_frame_only emits a usable single PNG from seconds 15, 18 or 25.
         """
         if not file_unique_id:
             raise ValueError("file_unique_id is required")

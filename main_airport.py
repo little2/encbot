@@ -149,6 +149,8 @@ from config import (
 from shared_config import SharedConfig
 from airport_storyboard import AirportBotApiSender, StoryboardIntegration, register_storyboard_handler
 from media_storyboard import StoryboardConfig
+from media_storyboard.image_output import is_mostly_uniform_image
+from media_storyboard.service import SUPPORTED_VIDEO_EXTENSIONS
 SharedConfig.load(True)
 
 
@@ -495,7 +497,7 @@ PREVIEW_DOWNLOAD_LIMIT = asyncio.Semaphore(4)
 PREVIEW_CACHE_LIMIT = 500
 PREVIEW_STYLE_ORIGINAL = "original-v1"
 PREVIEW_STYLE_IMAGE_DOCUMENT = "image-document-v1"
-PREVIEW_STYLE_VIDEO = "video-play-duration-v1"
+PREVIEW_STYLE_VIDEO = "video-play-duration-v2"
 PLAY_ICON_SIZES = (48, 64, 80, 96, 128)
 PREVIEW_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
 bot_name = ""
@@ -851,6 +853,7 @@ def _extract_media_metadata(message: Message, file_type: str) -> dict[str, Any]:
 		"file_size": max(0, int(getattr(media, "file_size", 0) or 0)),
 		"duration": max(0, int(getattr(media, "duration", 0) or 0)),
 		"file_name": str(getattr(media, "file_name", "") or ""),
+		"mime_type": str(getattr(media, "mime_type", "") or ""),
 	}
 
 
@@ -2686,43 +2689,42 @@ def _decorate_video_preview(image_bytes: bytes, duration: int) -> bytes:
 	position = ((image.width - icon.width) // 2, (image.height - icon.height) // 2)
 	image.paste(icon, position, icon)
 
-	if duration > 0:
-		short_edge = min(image.size)
-		font_size = max(11, min(16, short_edge // 28))
-		font = ImageFont.load_default(size=font_size)
-		duration_text = _format_preview_duration(duration)
-		badge_layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
-		draw = ImageDraw.Draw(badge_layer)
-		text_box = draw.textbbox((0, 0), duration_text, font=font)
-		text_width = text_box[2] - text_box[0]
-		text_height = text_box[3] - text_box[1]
-		padding_x = max(4, font_size // 3)
-		padding_y = 2
-		margin = max(5, short_edge // 40)
-		badge_width = text_width + padding_x * 2
-		badge_height = text_height + padding_y * 2
-		badge_left = image.width - margin - badge_width
-		badge_top = image.height - margin - badge_height
-		draw.rounded_rectangle(
-			(
-				badge_left,
-				badge_top,
-				badge_left + badge_width,
-				badge_top + badge_height,
-			),
-			radius=max(2, badge_height // 4),
-			fill=(0, 0, 0, 165),
-		)
-		draw.text(
-			(
-				badge_left + padding_x - text_box[0],
-				badge_top + padding_y - text_box[1],
-			),
-			duration_text,
-			font=font,
-			fill=(255, 255, 255, 240),
-		)
-		image = Image.alpha_composite(image, badge_layer)
+	short_edge = min(image.size)
+	font_size = max(11, min(16, short_edge // 28))
+	font = ImageFont.load_default(size=font_size)
+	duration_text = _format_preview_duration(duration) if duration > 0 else "--:--:--"
+	badge_layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
+	draw = ImageDraw.Draw(badge_layer)
+	text_box = draw.textbbox((0, 0), duration_text, font=font)
+	text_width = text_box[2] - text_box[0]
+	text_height = text_box[3] - text_box[1]
+	padding_x = max(4, font_size // 3)
+	padding_y = 2
+	margin = max(5, short_edge // 40)
+	badge_width = text_width + padding_x * 2
+	badge_height = text_height + padding_y * 2
+	badge_left = image.width - margin - badge_width
+	badge_top = image.height - margin - badge_height
+	draw.rounded_rectangle(
+		(
+			badge_left,
+			badge_top,
+			badge_left + badge_width,
+			badge_top + badge_height,
+		),
+		radius=max(2, badge_height // 4),
+		fill=(0, 0, 0, 165),
+	)
+	draw.text(
+		(
+			badge_left + padding_x - text_box[0],
+			badge_top + padding_y - text_box[1],
+		),
+		duration_text,
+		font=font,
+		fill=(255, 255, 255, 240),
+	)
+	image = Image.alpha_composite(image, badge_layer)
 
 	output = BytesIO()
 	image.convert("RGB").save(
@@ -2818,6 +2820,20 @@ async def _download_preview(
 		return cache_key, None
 
 
+def _is_video_preview_item(item: dict[str, Any]) -> bool:
+	file_type = str(item.get("file_type", ""))
+	if file_type == "video":
+		return True
+	if file_type != "document":
+		return False
+	return bool(
+		item.get("is_video")
+		or str(item.get("mime_type", "")).lower().startswith("video/")
+		or Path(str(item.get("file_name", ""))).suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
+		or (not item.get("mime_type") and not item.get("file_name") and int(item.get("duration", 0) or 0) > 0)
+	)
+
+
 async def _prepare_batch_preview_payloads(
 	items: list[dict[str, Any]],
 	*,
@@ -2842,14 +2858,14 @@ async def _prepare_batch_preview_payloads(
 			or item.get("file_unique_id", "")
 			or item.get("file_id", index)
 		)
-		is_video = file_type == "video"
+		is_video = _is_video_preview_item(item)
 		duration = max(0, int(item.get("duration", 0) or 0)) if is_video else 0
 		style = (
 			f"{PREVIEW_STYLE_VIDEO}-d{duration}"
 			if is_video
 			else PREVIEW_STYLE_ORIGINAL
 		)
-		if file_type == "document" and preview_file_id == str(item.get("file_id", "")):
+		if not is_video and file_type == "document" and preview_file_id == str(item.get("file_id", "")):
 			style = PREVIEW_STYLE_IMAGE_DOCUMENT
 		cache_key = (preview_unique_id, style)
 		preview_entries.append((cache_key, f"preview_{index + 1}.jpg", file_type == "document"))
@@ -3123,7 +3139,7 @@ async def _forward_encoded_if_whitelisted(
 				if file_type == "document" and not preview_file_id:
 					continue
 
-				is_video = file_type == "video"
+				is_video = _is_video_preview_item(parsed_item) or _is_video_preview_item(source_item or {})
 				duration = (
 					max(
 						0,
@@ -3141,7 +3157,7 @@ async def _forward_encoded_if_whitelisted(
 					if is_video
 					else PREVIEW_STYLE_ORIGINAL
 				)
-				if file_type == "document" and preview_file_id == str((source_item or {}).get("file_id", "")):
+				if not is_video and file_type == "document" and preview_file_id == str((source_item or {}).get("file_id", "")):
 					style = PREVIEW_STYLE_IMAGE_DOCUMENT
 				cache_key = (preview_unique_id, style)
 				preview_entries.append((cache_key, f"preview_{index + 1}.jpg", file_type == "document"))
@@ -3206,12 +3222,16 @@ async def _forward_encoded_if_whitelisted(
 
 			preview_batch_settings2 = preview_batch_settings.copy()
 
+
+			# preview_batch_settings2["chat_id"] = TERMINAL_CHANNEL_ID
+			# published_message = await _send_encoded_preview_message(preview_batch_settings2)
+
+			# TODO
 			for channel_config in terminal_channels_dict.values():
 				if not isinstance(channel_config, dict):
 					continue
-				preview_batch_settings2["chat_id"] = channel_config.get("chat_id")
-				# preview_batch_settings2["chat_id"] = TERMINAL_CHANNEL_ID
 
+				preview_batch_settings2["chat_id"] = channel_config.get("chat_id")
 				# print(f"Sending preview to secondary channel: {preview_batch_settings2}", flush=True)
 				try:
 					if channel_config.get("title") == terminal_id:
@@ -3758,6 +3778,7 @@ async def _handle_send_encoded(
 			"本批次包含已经送出或正在送出的媒体，请取消后重新上传。",
 			show_alert=True,
 		)
+		
 		return
 
 	state["send_status"] = "sending"
@@ -3971,10 +3992,11 @@ async def _prepare_document_storyboard_preview(
 	message: Message,
 	item: dict[str, Any],
 ) -> tuple[str, bytes | None]:
-	document = message.document
-	if (item.get("file_type") != "document" or document is None
-		or document.thumbnail is not None
-		or (document.mime_type or "").lower().startswith("image/")):
+	document = getattr(message, "document", None)
+	video = getattr(message, "video", None)
+	if (item.get("file_type") not in {"document", "video"}
+		or (document is None and video is None)
+		or (document is not None and (document.mime_type or "").lower().startswith("image/"))):
 		return "", None
 	try:
 		# enqueue_video filters video MIME types/extensions and checks service readiness.
@@ -4006,6 +4028,7 @@ async def _prepare_document_storyboard_preview(
 			lambda: _process_thumbnail(preview.path.read_bytes()),
 		)
 		item.update(
+			is_video=True,
 			thumb_file_id=photo.file_id, thumb_file_unique_id=photo.file_unique_id,
 			preview_file_id=photo.file_id, preview_unique_id=photo.file_unique_id,
 		)
@@ -4014,6 +4037,15 @@ async def _prepare_document_storyboard_preview(
 	except Exception as exc:
 		logging.getLogger(__name__).warning("Document storyboard preview failed: %s", type(exc).__name__)
 		return "", None
+
+
+def _is_usable_media_thumbnail(content: bytes | None) -> bool:
+	if not content:
+		return False
+	try:
+		return not is_mostly_uniform_image(BytesIO(content))
+	except (OSError, ValueError):
+		return False
 
 
 async def _prepare_queued_media_thumbnail(
@@ -4025,10 +4057,19 @@ async def _prepare_queued_media_thumbnail(
 ) -> None:
 	item_key = id(item)
 	try:
-		if not thumb_file_id and message is not None and item.get("file_type") == "document":
-			thumb_phash, thumb_bytes = await _prepare_document_storyboard_preview(message, item)
-		else:
+		if thumb_file_id:
 			thumb_phash, thumb_bytes = await _prepare_thumbnail(thumb_file_id)
+		else:
+			thumb_phash, thumb_bytes = "", None
+		document = getattr(message, "document", None)
+		is_image_document = document is not None and (document.mime_type or "").lower().startswith("image/")
+		if (message is not None and item.get("file_type") in {"document", "video"} and not is_image_document
+			and not await asyncio.to_thread(_is_usable_media_thumbnail, thumb_bytes)):
+			if thumb_file_id:
+				# 不让后续发布重新下载并使用已判定无效的旧封面。
+				item.update(thumb_file_id="", thumb_file_unique_id="",
+					preview_file_id="", preview_unique_id="")
+			thumb_phash, thumb_bytes = await _prepare_document_storyboard_preview(message, item)
 		item["thumb_phash"] = thumb_phash
 		_enqueue_media_forward(MediaForwardTask(
 			from_chat_id=forward_task.from_chat_id,
@@ -7654,6 +7695,7 @@ async def on_media(message: Message) -> None:
 	# storyboard_integration.enqueue_video(
 	# 	message, bot=bot, telegram_call=_telegram_call_with_retry, first_frame_only=True,
 	# 	file_unique_id=file_unique_id, receipt_timeout=BACKUP_MAN_REPLY_TIMEOUT_SECONDS,
+	# 	send_preview=True
 	# )
 
 	if await received_media_store.is_accepted(file_unique_id):
@@ -7664,6 +7706,7 @@ async def on_media(message: Message) -> None:
 		else:
 			notice = "此媒体已经收过，但找不到原批次编号，本批未计入"
 		await _notify_media_limit(message, notice)
+		# TODO
 		return
 
 	lock = USER_MEDIA_LOCKS.setdefault(key, asyncio.Lock())

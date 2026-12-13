@@ -1,4 +1,6 @@
 import os
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,6 +13,28 @@ from media_storyboard.image_output import jpeg_quality
 
 
 class JpegCacheTests(unittest.TestCase):
+    def test_single_frame_candidates_do_not_reuse_old_preview_policies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = StoryboardCache(directory)
+            legacy_payload = dict(
+                version=cache.VERSION, file_unique_id='uid', count=1, cols=1,
+                width=480, theme='frames_only', lang='zh', watermark='',
+                first_frame_only=True, first_frame_renderer=2,
+            )
+            legacy_key = hashlib.sha256(json.dumps(
+                legacy_payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+            ).encode('utf-8')).hexdigest()
+            current_key = cache.make_key(
+                file_unique_id='uid', filename='', count=1, cols=1, width=480,
+                theme='frames_only', lang='zh', first_frame_only=True,
+            )
+            self.assertNotEqual(current_key, legacy_key)
+            legacy_payload.update(first_frame_renderer=3, single_frame_seek_s=15)
+            old_15_key = hashlib.sha256(json.dumps(
+                legacy_payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+            ).encode('utf-8')).hexdigest()
+            self.assertNotEqual(current_key, old_15_key)
+
     def test_jpeg_and_png_support_prune_size_and_delete(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

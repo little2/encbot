@@ -4,10 +4,11 @@ import __future__
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from io import BytesIO
 import imagehash
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageDraw, ImageFont
+from media_storyboard.service import SUPPORTED_VIDEO_EXTENSIONS
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import BufferedInputFile
@@ -65,12 +66,14 @@ class TextBroadcastTests(unittest.IsolatedAsyncioTestCase):
         tree = ast.parse(source.read_text())
         nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                  and node.name in {"_prepare_batch_preview_payloads", "_process_preview_batch",
-                                   "_extract_preview_info", "_process_thumbnail"}]
+                                   "_extract_preview_info", "_process_thumbnail", "_is_video_preview_item"}]
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec",
                      flags=__future__.annotations.compiler_flag), self.ns)
         self.ns.update({
             "PREVIEW_STYLE_ORIGINAL": "original", "FALLBACK_PREVIEW_BYTES": b"placeholder",
             "PREVIEW_STYLE_IMAGE_DOCUMENT": "image-document-v1",
+            "PREVIEW_STYLE_VIDEO": "video-play-duration-v2",
+            "Path": Path, "SUPPORTED_VIDEO_EXTENSIONS": SUPPORTED_VIDEO_EXTENSIONS,
             "Image": Image, "ImageOps": ImageOps, "BytesIO": BytesIO, "imagehash": imagehash,
             "_preview_cache_get": lambda key: None,
             "_preview_cache_set": lambda key, value: None,
@@ -87,6 +90,63 @@ class TextBroadcastTests(unittest.IsolatedAsyncioTestCase):
         return [{"file_type": "document", "file_id": "doc-id",
                  "thumb_file_id": "thumb-id" if has_thumbnail else "",
                  "thumb_file_unique_id": "thumb-unique"}]
+
+    async def test_video_documents_use_play_icon_and_duration_in_both_preview_paths(self):
+        for metadata in ({'mime_type': 'video/mp4'}, {'file_name': 'CLIP.MKV'}, {'is_video': True}, {}):
+            with self.subTest(metadata=metadata):
+                items = self.configure_document_preview()
+                items[0].update(metadata, duration=125)
+                decorate = Mock(return_value=b'video-with-play-and-duration')
+                self.ns['_decorate_video_preview'] = decorate
+                payloads = await self.ns['_prepare_batch_preview_payloads'](items)
+                self.assertEqual(payloads, [(b'video-with-play-and-duration', 'preview_1.jpg')])
+                decorate.assert_called_once_with(b'document-thumbnail', 125)
+                decorate.reset_mock()
+                result = await self.ns['_forward_encoded_if_whitelisted'](456, 'batch', 'encoded', items)
+                self.assertEqual(result['mode'], 'preview')
+                decorate.assert_called_once_with(b'document-thumbnail', 125)
+
+    def test_video_detection_does_not_decorate_photos_or_other_documents(self):
+        self.configure_document_preview()
+        detect = self.ns['_is_video_preview_item']
+        for item in ({'file_type': 'photo'}, {'file_type': 'audio', 'duration': 120},
+                     {'file_type': 'document', 'file_name': 'image.png'},
+                     {'file_type': 'document', 'mime_type': 'application/pdf'},
+                     {'file_type': 'document'}):
+            with self.subTest(item=item):
+                self.assertFalse(detect(item))
+        self.assertTrue(detect({'file_type': 'video'}))
+
+    async def test_generated_video_without_duration_still_gets_video_decoration(self):
+        items = self.configure_document_preview()
+        items[0].update(is_video=True, duration=0)
+        decorate = Mock(return_value=b'video-with-unknown-duration')
+        self.ns['_decorate_video_preview'] = decorate
+        await self.ns['_prepare_batch_preview_payloads'](items)
+        decorate.assert_called_once_with(b'document-thumbnail', 0)
+
+    def test_real_video_decoration_draws_icon_and_duration_badge_even_when_unknown(self):
+        source = Path(__file__).resolve().parents[1] / 'main_airport.py'
+        nodes = [node for node in ast.parse(source.read_text()).body
+                 if isinstance(node, ast.FunctionDef) and node.name in {'_decorate_video_preview', '_format_preview_duration'}]
+        icon = Mock(return_value=Image.new('RGBA', (24, 24), 'red'))
+        namespace = dict(Image=Image, ImageOps=ImageOps, ImageDraw=ImageDraw, ImageFont=ImageFont,
+                         BytesIO=BytesIO, _get_play_icon=icon)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), namespace)
+        buffer = BytesIO()
+        Image.new('RGB', (320, 180), 'white').save(buffer, 'PNG')
+        results = []
+        for duration in (125, 0):
+            result = namespace['_decorate_video_preview'](buffer.getvalue(), duration)
+            results.append(result)
+            with Image.open(BytesIO(result)) as image:
+                red, green, blue = image.getpixel((160, 90))
+                self.assertGreater(red, 200)
+                self.assertLess(green, 50)
+                self.assertLess(blue, 50)
+                self.assertLess(image.crop((200, 145, 315, 175)).convert('L').getextrema()[0], 150)
+        self.assertEqual(icon.call_count, 2)
+        self.assertNotEqual(results[0], results[1])
 
     def image_document_items(self, *, mime_type="image/png", thumbnail=None):
         document = SimpleNamespace(file_id="doc-id", file_unique_id="image-uid",

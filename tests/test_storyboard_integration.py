@@ -524,7 +524,7 @@ class StoryboardTests(unittest.IsolatedAsyncioTestCase):
         self.renderer.assert_not_awaited()
         await runtime.stop()
 
-    async def test_first_frame_preview_keeps_local_time_zero_extraction(self):
+    async def test_single_frame_preview_keeps_local_extraction(self):
         runtime, bot, message, call, client, handlers = self.external_setup([self.external_image()])
         await runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id='uid', first_frame_only=True)
         client.get_entity.assert_not_awaited()
@@ -705,7 +705,7 @@ class StoryboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.renderer.await_args_list[1].kwargs['first_frame_only'])
         self.assertEqual(self.renderer.await_args_list[1].kwargs['count'], 1)
         self.assertEqual(self.renderer.await_args_list[1].kwargs['width'], 480)
-        self.assertEqual(bot.send_photo.await_args.kwargs['caption'], '🖼 视频首帧预览')
+        self.assertEqual(bot.send_photo.await_args.kwargs['caption'], '🖼 视频单帧预览')
         other = SimpleNamespace(**vars(message))
         other.chat = SimpleNamespace(id=8)
         await runtime.enqueue_video(other, send_preview=True, bot=bot, telegram_call=call,

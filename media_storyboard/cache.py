@@ -79,7 +79,8 @@ class StoryboardCache:
             payload.update(image_format="jpeg", jpeg_quality=jpeg_quality())
         if first_frame_only:
             payload.update(first_frame_only=True, count=1, cols=1,
-                           width=min(int(width), 480), first_frame_renderer=2)
+                           width=min(int(width), 480), first_frame_renderer=4,
+                           single_frame_seek_s=[15, 18, 25])
         raw = json.dumps(
             payload,
             sort_keys=True,

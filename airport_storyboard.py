@@ -399,7 +399,7 @@ class StoryboardIntegration:
                       first_frame_only: bool = False, send_preview: bool = False) -> asyncio.Task | None:
         """Schedule previews; the task returns GeneratedVideoPreview on success.
 
-        first_frame_only=True extracts the frame at time zero.
+        first_frame_only=True tries seconds 15, 18, 25 for a non-uniform single frame.
         send_preview=True also sends the image to the user; by default only generate.
         """
         context = dict(bot_id=bot.id, chat_id=message.chat.id, file_unique_id=file_unique_id,
@@ -494,7 +494,7 @@ class StoryboardIntegration:
     def _log_video_status(status: str, *, bot_id: int, chat_id: int,
                             file_unique_id: str, first_frame_only: bool, **details: Any) -> None:
         """Keep lifecycle milestones at INFO and detailed diagnostics at DEBUG."""
-        mode = "首帧" if first_frame_only else "分镜"
+        mode = "单帧预览" if first_frame_only else "分镜"
         extra = " ".join(f"{key}={value}" for key, value in details.items())
         important = any(word in status for word in (
             "已加入队列", "正在生成预览", "采用外部分镜", "命中缓存", "正在发送预览", "耗时汇总", "失败", "异常", "取消", "服务未就绪",
@@ -641,7 +641,7 @@ class StoryboardIntegration:
             with stage_timer("发送预览", file_unique_id=file_unique_id):
                 sent_preview = await AirportBotApiSender(bot, telegram_call).send_storyboard_photo(
                     bot_id=bot.id, chat_id=message.chat.id, photo_path=result.path,
-                    caption="🖼 视频首帧预览" if first_frame_only else "🎞 视频分镜预览",
+                    caption="🖼 视频单帧预览" if first_frame_only else "🎞 视频分镜预览",
                     as_jpeg=True,
                 )
             timings["send_s"] = f"{perf_counter() - stage_started:.3f}"

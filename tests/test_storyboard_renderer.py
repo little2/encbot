@@ -68,6 +68,67 @@ class ContactFrameProbeTests(unittest.TestCase):
 
 
 class FirstFrameProbeTests(unittest.TestCase):
+    def test_candidates_stop_at_first_valid_frame_or_fail_after_25(self):
+        cases = [(['valid'], [15]), (['uniform', 'valid'], [15, 18]),
+                 (['missing', 'uniform', 'valid'], [15, 18, 25]),
+                 (['uniform', 'missing', 'uniform'], [15, 18, 25])]
+        for outcomes, expected in cases:
+            with self.subTest(outcomes=outcomes), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / 'frame.png'
+                source = SourceInfo(url='video', filename='video.mp4', size=100)
+                attempts = []
+
+                def extract(source, output, *, timestamp, **kwargs):
+                    self.assertFalse(output.exists())
+                    kind = outcomes[len(attempts)]
+                    attempts.append(timestamp)
+                    if kind == 'missing':
+                        raise RuntimeError('no frame')
+                    image = Image.new('RGB', (64, 64), 'black')
+                    if kind == 'valid':
+                        image.paste('white', (0, 0, 32, 64))
+                    image.save(output)
+
+                with patch.object(StoryboardService, '_extract_preview_frame', side_effect=extract):
+                    if 'valid' in outcomes:
+                        self.assertEqual(StoryboardService._render_first_frame(
+                            source, output, width=480, timeout=20), output)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, '15, 18 or 25'):
+                            StoryboardService._render_first_frame(source, output, width=480, timeout=20)
+                        self.assertFalse(output.exists())
+                self.assertEqual(attempts, expected)
+
+    def test_uniform_detection_rejects_dominant_color_with_small_overlay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'frame.png'
+            for overlay_width, expected in [(0, True), (4, True), (24, False)]:
+                with self.subTest(overlay_width=overlay_width):
+                    image = Image.new('RGB', (64, 64), (10, 12, 11))
+                    image.paste('white', (0, 0, overlay_width, 64))
+                    image.save(output)
+                    self.assertEqual(StoryboardService._is_uniform_preview(output), expected)
+
+    def test_candidates_share_deadline_and_reserve_time_for_later_attempts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = SourceInfo(url='video', filename='video.mp4', size=100)
+            output = Path(directory) / 'frame.png'
+            with patch('media_storyboard.service.perf_counter', side_effect=[100, 100, 110, 120]), \
+                    patch.object(StoryboardService, '_extract_preview_frame', side_effect=RuntimeError()) as extract:
+                with self.assertRaisesRegex(RuntimeError, '15, 18 or 25'):
+                    StoryboardService._render_first_frame(source, output, width=480, timeout=30)
+            self.assertEqual([call.kwargs['timeout'] for call in extract.call_args_list], [10, 10, 10])
+
+    def test_missing_frames_only_try_15_18_and_25(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'frame.png'
+            source = SourceInfo(url='short.mp4', filename='short.mp4', size=100)
+            with patch('media_storyboard.service.subprocess.run') as run:
+                with self.assertRaisesRegex(RuntimeError, '15, 18 or 25'):
+                    StoryboardService._render_first_frame(source, output, width=480, timeout=20)
+            self.assertEqual([call.args[0][call.args[0].index('-ss') + 1] for call in run.call_args_list],
+                             ['15.000', '15.000', '18.000', '18.000', '25.000', '25.000'])
+
     def test_fallback_does_not_extend_total_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'frame.png'
@@ -76,7 +137,7 @@ class FirstFrameProbeTests(unittest.TestCase):
                     patch('media_storyboard.service.subprocess.run',
                           side_effect=subprocess.TimeoutExpired('ffmpeg', 10)) as run:
                 with self.assertRaises(subprocess.TimeoutExpired):
-                    StoryboardService._render_first_frame(source, output, width=480, timeout=20)
+                    StoryboardService._extract_preview_frame(source, output, width=480, timeout=20, timestamp=15)
             run.assert_called_once()
 
     def test_fast_probe_options_precede_input_and_succeed_without_retry(self):
@@ -85,6 +146,7 @@ class FirstFrameProbeTests(unittest.TestCase):
             source = SourceInfo(url='http://127.0.0.1/source', filename='video.mp4', size=100)
 
             def render(args, **kwargs):
+                self.assertEqual(args[args.index('-ss') + 1], '15.000')
                 self.assertLess(args.index('-probesize'), args.index('-i'))
                 self.assertEqual(args[args.index('-probesize') + 1], '262144')
                 self.assertEqual(args[args.index('-analyzeduration') + 1], '500000')
@@ -92,7 +154,7 @@ class FirstFrameProbeTests(unittest.TestCase):
                 Image.new('RGB', (16, 16)).save(output)
 
             with patch('media_storyboard.service.subprocess.run', side_effect=render) as run:
-                StoryboardService._render_first_frame(source, output, width=480, timeout=20)
+                StoryboardService._extract_preview_frame(source, output, width=480, timeout=20, timestamp=15)
             run.assert_called_once()
 
     def test_failed_timed_out_or_empty_fast_probe_retries_original_options(self):
@@ -104,6 +166,7 @@ class FirstFrameProbeTests(unittest.TestCase):
 
                 def render(args, **kwargs):
                     calls.append(args)
+                    self.assertEqual(args[args.index('-ss') + 1], '15.000')
                     if len(calls) == 1:
                         output.write_bytes(b'partial' if failure != 'empty' else b'')
                         if failure == 'error':
@@ -119,7 +182,7 @@ class FirstFrameProbeTests(unittest.TestCase):
                     Image.new('RGB', (16, 16), 'red').save(output)
 
                 with patch('media_storyboard.service.subprocess.run', side_effect=render):
-                    StoryboardService._render_first_frame(source, output, width=480, timeout=20)
+                    StoryboardService._extract_preview_frame(source, output, width=480, timeout=20, timestamp=15)
                 self.assertEqual(len(calls), 2)
                 with Image.open(output) as image:
                     self.assertEqual(image.format, 'PNG')
@@ -127,6 +190,25 @@ class FirstFrameProbeTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg')
 class StoryboardRendererTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_uniform_15_and_18_second_frames_fall_back_to_25(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture, output = root / 'fallback.mp4', root / 'preview.png'
+            await asyncio.to_thread(subprocess.run, [
+                'ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
+                '-i', 'color=black:size=160x90:rate=1:duration=25[b];'
+                      'testsrc2=size=160x90:rate=1:duration=2[t];[b][t]concat=n=2:v=1:a=0',
+                '-c:v', 'mpeg4', str(fixture),
+            ], check=True, capture_output=True)
+            await asyncio.to_thread(
+                StoryboardService._render_first_frame,
+                SourceInfo(str(fixture), fixture.name, fixture.stat().st_size),
+                output, width=480, timeout=30,
+            )
+            self.assertFalse(StoryboardService._is_uniform_preview(output))
+            with Image.open(output) as image:
+                self.assertEqual(image.size, (160, 90))
+
     async def test_frames_only_keeps_static_tiles_without_retries_or_text(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -170,7 +252,7 @@ class StoryboardRendererTests(unittest.IsolatedAsyncioTestCase):
                     output = root / f'{source_size}.png'
                     await asyncio.to_thread(subprocess.run, [
                         'ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
-                        '-i', f'color=red:size={source_size}:rate=1:duration=1',
+                        '-i', f'testsrc2=size={source_size}:rate=1:duration=16',
                         '-c:v', 'mpeg4', str(fixture),
                     ], check=True, capture_output=True)
                     await asyncio.to_thread(
@@ -188,8 +270,9 @@ class StoryboardRendererTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(subprocess.run, [
                 'ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
                 '-i', 'color=red:size=320x180:rate=12:duration=1[r];'
-                      'color=blue:size=320x180:rate=12:duration=2[b];'
-                      '[r][b]concat=n=2:v=1:a=0', '-t', '3', '-c:v', 'mpeg4',
+                      'color=blue:size=320x180:rate=12:duration=15[b];'
+                      '[r][b]concat=n=2:v=1:a=0,drawbox=x=160:y=0:w=160:h=180:color=green:t=fill',
+                '-t', '16', '-c:v', 'mpeg4',
                 '-movflags', '+faststart', str(fixture),
             ], check=True, capture_output=True)
             data = fixture.read_bytes()
@@ -242,12 +325,12 @@ class StoryboardRendererTests(unittest.IsolatedAsyncioTestCase):
                 with Image.open(first.path) as image:
                     self.assertEqual(image.format, 'PNG')
                     self.assertEqual(image.size, (320, 180))
-                    # The opening second is red; later frames are blue. No sheet header.
-                    for position in [(0, 0), (160, 90), (319, 179)]:
+                    # The opening second is red; second 15 is blue. No sheet header.
+                    for position in [(0, 0), (80, 90), (150, 179)]:
                         red, green, blue = image.convert('RGB').getpixel(position)
-                        self.assertGreater(red, 240)
+                        self.assertLess(red, 15)
                         self.assertLess(green, 15)
-                        self.assertLess(blue, 15)
+                        self.assertGreater(blue, 240)
                 client.get_messages.side_effect = AssertionError('cache hit must not contact Telegram')
                 cached_first = await service.get_cached_result(
                     file_unique_id='synthetic', count=1, cols=1, width=640, first_frame_only=True,

@@ -139,10 +139,12 @@ def timed_request_class(base):
     class TimedRequest(base):
         _telegram_write_timing = True
 
-        async def write_bytes(self, writer, conn):
+        async def write_bytes(self, writer, conn, *args, **kwargs):
+            # aiohttp versions may add arguments to this internal method.
+            # Preserve the installed base class's calling convention verbatim.
             timing = _active_trace.get()
             if timing is None:
-                return await super().write_bytes(writer, conn)
+                return await super().write_bytes(writer, conn, *args, **kwargs)
             started = perf_counter()
             original_drain = writer.drain
 
@@ -157,7 +159,7 @@ def timed_request_class(base):
             writer.drain = measured_drain
             timing.write_trace_available = True
             try:
-                return await super().write_bytes(writer, conn)
+                return await super().write_bytes(writer, conn, *args, **kwargs)
             finally:
                 writer.drain = original_drain
                 timing.body_write_s += perf_counter() - started

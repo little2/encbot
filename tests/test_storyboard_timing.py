@@ -25,19 +25,23 @@ class StoryboardTimingTests(unittest.TestCase):
                 with stage_timer(stage, file_unique_id='uid'):
                     pass
             for event in ('HTTP阶段', 'HTTP汇总', '完成'):
-                log_telegram_timing(event, stage='限流等待', elapsed_s=1, outcome='成功')
+                for outcome in ('成功', '失败', '取消'):
+                    log_telegram_timing(event, stage='限流等待', elapsed_s=1, outcome=outcome)
+            for stage in ('单帧抽取', '快速探测抽帧'):
+                with self.assertRaises(ValueError):
+                    with stage_timer(stage, file_unique_id='uid'):
+                        raise ValueError('fallback will handle this')
 
-    def test_retry_and_failed_sends_remain_visible(self):
+    def test_retry_remains_visible(self):
         with self.assertLogs('storyboard', level='INFO') as logs:
             log_telegram_timing('重试', attempt=2)
-            log_telegram_timing('完成', outcome='失败')
-        self.assertEqual(len(logs.output), 2)
+        self.assertEqual(len(logs.output), 1)
 
     def test_failure_and_cancellation_are_logged_and_propagated(self):
         for error, outcome in [(ValueError('invalid'), '失败'), (asyncio.CancelledError(), '取消')]:
             with self.subTest(outcome=outcome), self.assertLogs('storyboard', level='INFO') as logs:
                 with self.assertRaises(type(error)):
-                    with stage_timer('抽帧', file_unique_id='uid'):
+                    with stage_timer('上传投稿预览', file_unique_id='uid'):
                         raise error
             self.assertIn(f'outcome={outcome}', logs.output[-1])
             self.assertIn('elapsed_s=', logs.output[-1])

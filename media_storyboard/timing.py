@@ -22,7 +22,9 @@ def get_logger(name):
 
 def log_telegram_timing(event, **details):
     extra = " ".join(f"{key}={value}" for key, value in details.items())
-    important = event == "重试" or details.get('outcome') in {'失败', '取消'}
+    # Nested HTTP/gate failures describe the same attempt several times.
+    # The enclosing upload stage reports the final result at INFO.
+    important = event == "重试"
     _logger.log(logging.INFO if important else logging.DEBUG,
                 "[STORYBOARD] 发送明细 %s file_unique_id=%s %s", event, _file_unique_id.get(), extra)
 
@@ -43,7 +45,9 @@ def stage_timer(stage, *, file_unique_id=None, **details):
         outcome = "取消"
         raise
     finally:
-        _logger.log(level if outcome == '成功' else logging.INFO,
+        # A failed fast extraction may recover through the full-probe fallback.
+        # Keep these internal attempts at DEBUG, including failures/cancellation.
+        _logger.log(level,
                      "[STORYBOARD] 完成 stage=%s file_unique_id=%s elapsed_s=%.3f outcome=%s %s",
                      stage, uid, perf_counter() - started, outcome, extra)
         if token is not None:

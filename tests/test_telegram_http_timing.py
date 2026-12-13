@@ -15,6 +15,47 @@ from utils.telegram_http_timing import capture_http_timing, install_http_trace, 
 
 
 class HttpTimingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_extra_writer_arguments_are_forwarded_with_and_without_tracing(self):
+        calls = []
+
+        async def drain():
+            pass
+
+        class BaseRequest:
+            async def write_bytes(self, writer, conn, content_length=None, *, extra=None):
+                calls.append((writer, conn, content_length, extra))
+                await writer.drain()
+                writer._eof = True
+                return 'sent'
+
+        request = timed_request_class(BaseRequest)()
+        writer = SimpleNamespace(drain=drain, _eof=False)
+        conn = object()
+        self.assertEqual(await request.write_bytes(writer, conn, 123, extra='untraced'), 'sent')
+        with capture_http_timing('SendPhoto') as timing:
+            self.assertEqual(await request.write_bytes(writer, conn, 456, extra='traced'), 'sent')
+            self.assertTrue(timing.write_trace_available)
+        self.assertEqual(calls, [(writer, conn, 123, 'untraced'), (writer, conn, 456, 'traced')])
+        self.assertIs(writer.drain, drain)
+
+    async def test_writer_failure_and_cancellation_restore_drain_and_preserve_exception(self):
+        async def drain():
+            pass
+
+        for error in (RuntimeError('write failed'), asyncio.CancelledError()):
+            with self.subTest(error=type(error).__name__):
+                class BaseRequest:
+                    async def write_bytes(self, writer, conn, content_length):
+                        await writer.drain()
+                        raise error
+
+                writer = SimpleNamespace(drain=drain, _eof=False)
+                with self.assertRaises(type(error)) as raised:
+                    with capture_http_timing('SendPhoto'):
+                        await timed_request_class(BaseRequest)().write_bytes(writer, None, 123)
+                self.assertIs(raised.exception, error)
+                self.assertIs(writer.drain, drain)
+
     async def test_writer_drain_is_measured_and_restored(self):
         async def drain():
             await asyncio.sleep(0.01)

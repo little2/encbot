@@ -41,6 +41,33 @@ def media(unique_id, message_id, *, file_id=None):
 
 
 class AirportStoreContract:
+    async def test_recovery_progress_is_per_request_and_terminal_outcomes_do_not_regress(self):
+        store = self.stores.received_media
+        await store.record_recovery_progress("request.1", 7, 99, 3)
+        await store.record_recovery_progress("request.2", 7, 99, 3, "sent")
+        await store.record_recovery_progress("request.3", 7, 99, 3, "uncertain")
+        await store.record_recovery_progress("other.1", 7, 100, 1, "failed")
+        await store.record_recovery_progress("request.3", 7, 99, 3, "waiting")
+        await store.record_recovery_progress("request.2", 7, 99, 3, "sent")
+        progress = await store.get_recovery_progress("request.1")
+        self.assertEqual((progress["succeeded"], progress["failed"], progress["pending"]), (1, 1, 1))
+        self.assertEqual(progress["notice_message_id"], 99)
+        self.assertEqual(progress["total_items"], 3)
+        self.assertIsNone(await store.get_recovery_progress("missing.1"))
+
+    async def test_delivery_settlement_updates_progress_once(self):
+        store = self.stores.received_media
+        for index, outcome in enumerate(("failed", "uncertain", "sent"), 1):
+            key = f"settlement.{index}"
+            await store.record_recovery_progress(key, 7, 99, 3)
+            item = media(f"settle-{index}", index)
+            item["_delivery"] = dict(id=key, runway_id=33, receiver_id=7, minutes=5, deadline=NOW + 3600)
+            await store.reserve_backup(33, 44, item)
+            self.assertTrue(await store.settle_delivery(key, outcome, "waiting"))
+            self.assertFalse(await store.settle_delivery(key, outcome, "waiting"))
+        progress = await store.get_recovery_progress("settlement.1")
+        self.assertEqual((progress["succeeded"], progress["failed"], progress["pending"]), (1, 2, 0))
+
     async def test_exposes_all_six_store_contracts(self):
         self.assertIsInstance(self.stores.batches, BatchStore)
         self.assertIsInstance(self.stores.batch_views, BatchViewStore)

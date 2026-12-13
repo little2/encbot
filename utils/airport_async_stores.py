@@ -74,6 +74,9 @@ class ReceivedMediaStore(Protocol):
     async def next_delivery(self, tower_id: int, userbot_id: int) -> dict | None: ...
     async def claim_delivery(self, key: str) -> bool: ...
     async def settle_delivery(self, key: str, outcome: str, expected: str) -> bool: ...
+    async def record_recovery_progress(self, key: str, chat_id: int, message_id: int,
+                                       total_items: int, outcome: str = "pending") -> None: ...
+    async def get_recovery_progress(self, key: str) -> dict | None: ...
     async def complete_backup(self, job: dict, chat_id: int, message_id: int) -> None: ...
     async def find_backup_receipt(self, tower_id: int, userbot_id: int, caption: str, sticker_uid: str) -> dict | None: ...
     async def release_rejected_backup(self, job: dict) -> None: ...
@@ -646,7 +649,37 @@ class _ReceivedMediaStore:
                     UPDATE user_expire SET expire_timestamp=expire_timestamp+$1, update_timestamp=$2
                     WHERE user_id=$3
                 """, row["minutes"] * 60, now, row["receiver_id"])
+            if row:
+                await conn.execute("""
+                    UPDATE media_recovery_progress SET status=$1 WHERE recovery_id=$2
+                """, outcome, key)
             return bool(row)
+
+    async def record_recovery_progress(self, key, chat_id, message_id, total_items, outcome="pending"):
+        if outcome not in {"pending", "waiting", "sent", "failed", "uncertain"}:
+            raise ValueError("Invalid recovery outcome")
+        request_id = key.rsplit(".", 1)[0]
+        async with self.database.transaction(write=True) as conn:
+            await conn.execute("""
+                INSERT INTO media_recovery_progress
+                    (recovery_id, request_id, notice_chat_id, notice_message_id, total_items, status)
+                VALUES ($1,$2,$3,$4,$5,$6)
+                ON CONFLICT(recovery_id) DO UPDATE SET status=excluded.status
+                WHERE media_recovery_progress.status IN ('pending','waiting')
+                    AND excluded.status != 'pending'
+            """, key, request_id, chat_id, message_id, total_items, outcome)
+
+    async def get_recovery_progress(self, key):
+        async with self.database.transaction() as conn:
+            row = await conn.fetchrow("""
+                SELECT MIN(notice_chat_id) AS notice_chat_id,
+                    MIN(notice_message_id) AS notice_message_id, MAX(total_items) AS total_items,
+                    SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS succeeded,
+                    SUM(CASE WHEN status IN ('failed','uncertain') THEN 1 ELSE 0 END) AS failed,
+                    SUM(CASE WHEN status IN ('pending','waiting') THEN 1 ELSE 0 END) AS pending
+                FROM media_recovery_progress WHERE request_id=$1
+            """, key.rsplit(".", 1)[0])
+            return dict(row) if row and row["notice_message_id"] is not None else None
 
     async def find_backup_receipt(self, tower_id, userbot_id, caption, sticker_uid):
         async with self.database.transaction() as conn:
@@ -1098,6 +1131,14 @@ async def _initialize_airport_schema_on_connection(conn, backend):
     """)
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_delivery_ready ON userbot_delivery(tower_id,userbot_id,status,updated_at)")
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_delivery_receipt ON userbot_delivery(receipt_tag,status)")
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS media_recovery_progress (
+            recovery_id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
+            notice_chat_id BIGINT NOT NULL, notice_message_id BIGINT NOT NULL,
+            total_items BIGINT NOT NULL, status TEXT NOT NULL
+        )
+    """)
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_recovery_request ON media_recovery_progress(request_id)")
     await conn.execute("""
         INSERT INTO userbot_media_copy (userbot_id, file_unique_id, chat_id, message_id)
         SELECT 0, file_unique_id, storage_chat_id, storage_message_id FROM received_media

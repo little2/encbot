@@ -453,6 +453,7 @@ AIRPORT_QUIZ_LOCKS: dict[int, asyncio.Lock] = {}
 AIRPORT_INVITE_LINK_LOCK = asyncio.Lock()
 INVITE_LINK_LOCKS: dict[str, asyncio.Lock] = {}
 X_MAN_REQUEST_LOCK = asyncio.Lock()
+RECOVERY_NOTICE_LOCK = asyncio.Lock()
 X_MAN_PENDING_REPLY: asyncio.Future[str] | None = None
 X_MAN_PENDING_REQUEST_MESSAGE_ID: int | None = None
 X_MAN_PENDING_FILE_UNIQUE_ID: str | None = None
@@ -1625,10 +1626,18 @@ async def _wait_for_userbot_media_with_bot(active_bot, file_unique_id, userbot_i
 async def _request_x_man(
 	file_unique_id: str,
 	sending_bot: Bot | None = None,
+	*, report_progress=None,
 ) -> str | None:
 	global X_MAN_PENDING_REPLY
 	global X_MAN_PENDING_REQUEST_MESSAGE_ID, X_MAN_PENDING_FILE_UNIQUE_ID
 	global X_MAN_PENDING_BOT_ID, X_MAN_REPLY_MESSAGE_ID
+
+	async def report(stage):
+		if report_progress is not None:
+			try:
+				await report_progress(stage)
+			except Exception as exc:
+				print(f"[X_MAN] progress update failed: {exc}", flush=True)
 
 	active_bot = sending_bot if sending_bot is not None else bot
 	primary_id = int(SharedConfig.get("x_man_bot_id", 0) or 0)
@@ -1636,11 +1645,16 @@ async def _request_x_man(
 	targets = list(dict.fromkeys(target for target in (preferred_id, primary_id) if target > 0))
 	if not targets:
 		print("[X_MAN] no X_MAN bot is configured", flush=True)
+		await report("⚠️ 未配置制造厂")
 		return None
 
+	await report("⏳ 等候制造厂请求通道")
 	async with X_MAN_REQUEST_LOCK:
 		preferred_failed = False
 		for target_id in targets:
+			factory = "第二制造厂" if target_id == preferred_id else "原制造厂"
+			if preferred_failed:
+				await report("🔄 切换至原制造厂")
 			pending_reply = asyncio.get_running_loop().create_future()
 			X_MAN_PENDING_REPLY = pending_reply if active_bot is bot else None
 			X_MAN_PENDING_FILE_UNIQUE_ID = file_unique_id
@@ -1649,8 +1663,10 @@ async def _request_x_man(
 			X_MAN_REPLY_MESSAGE_ID = None
 			reply_file_id = None
 			try:
+				await report(f"🛠 向{factory}请求媒体")
 				request_message = await active_bot.send_message(target_id, file_unique_id)
 				X_MAN_PENDING_REQUEST_MESSAGE_ID = request_message.message_id
+				await report(f"📡 等待{factory}回复（最多 {X_MAN_REPLY_TIMEOUT_SECONDS} 秒）")
 				if active_bot is bot:
 					reply_file_id = await asyncio.wait_for(pending_reply, timeout=X_MAN_REPLY_TIMEOUT_SECONDS)
 				else:
@@ -1660,19 +1676,26 @@ async def _request_x_man(
 
 				# 若第二个失败、原机器人成功，会额外将收到的媒体转发给 x_man_bot_id2
 				if reply_file_id and reply_file_id != "na":
+					await report(f"✅ {factory}已返回媒体")
 					if preferred_failed and target_id == primary_id and X_MAN_REPLY_MESSAGE_ID is not None:
 						try:
+							await report("📦 向第二制造厂补发媒体")
 							await asyncio.wait_for(active_bot.forward_message(
 								chat_id=preferred_id, from_chat_id=target_id,
 								message_id=X_MAN_REPLY_MESSAGE_ID,
 							), timeout=30)
+							await report("✅ 已向第二制造厂补发媒体")
 						except Exception as exc:
 							print(f"[X_MAN] media backfill to {preferred_id} failed: {exc}", flush=True)
+							await report("⚠️ 第二制造厂补发失败，已取得的媒体仍可使用")
 					return reply_file_id
+				await report(f"⚠️ {factory}未找到媒体")
 			except TimeoutError:
 				print(f"[X_MAN] reply timed out: bot={target_id} file_unique_id={file_unique_id}", flush=True)
+				await report(f"⌛ {factory}回复超时")
 			except Exception as exc:
 				print(f"[X_MAN] request to {target_id} failed: {exc}", flush=True)
+				await report(f"⚠️ {factory}请求失败")
 			finally:
 				X_MAN_PENDING_REPLY = None
 				X_MAN_PENDING_REQUEST_MESSAGE_ID = None
@@ -1683,6 +1706,7 @@ async def _request_x_man(
 					pending_reply.cancel()
 			if target_id == preferred_id:
 				preferred_failed = True
+	await report("❌ 制造厂未能恢复媒体")
 	return None
 
 
@@ -1804,7 +1828,7 @@ async def _upload_userbot_backup(userbot, job, report):
 		if stock_location or await known_receipt():
 			return True
 		await report("🛠 联系制造厂")
-		replacement = await _request_x_man(uid, bot)
+		replacement = await _request_x_man(uid, bot, report_progress=report)
 		if not replacement:
 			return False
 		await received_media_store.save_backup_file(tag, replacement)
@@ -1893,6 +1917,33 @@ async def _request_backup_man(
 	return candidate if accepted else None
 
 
+async def _update_recovery_notice_from_store(key, stage, item_index=None):
+	"""Refresh the original notice from durable per-item outcomes."""
+	progress = None
+	try:
+		async with RECOVERY_NOTICE_LOCK:
+			progress = await received_media_store.get_recovery_progress(key)
+			if progress is None:
+				return False
+			if stage == "✅ 班机调度结束" and progress["pending"]:
+				stage = "📡 等待送达确认"
+			current = f"第 {item_index}/{progress['total_items']} 班：{stage}" if item_index else stage
+			icon = "⏳" if item_index or progress["pending"] else ("⚠️" if progress["failed"] else "✅")
+			footer = "\n请勿重复申请" if item_index or progress["pending"] else ""
+			await bot.edit_message_text(
+				chat_id=progress["notice_chat_id"], message_id=progress["notice_message_id"],
+				text=(
+					f"{icon} 机场调度进度\n{current}\n"
+					f"已恢复并送达：{progress['succeeded']} 班；暂未恢复：{progress['failed']} 班"
+					f"{footer}"
+				),
+			)
+			return True
+	except Exception as exc:
+		print(f"[MEDIA_SEND] durable recovery progress update failed: {exc}", flush=True)
+		return progress is not None
+
+
 async def _resume_userbot_delivery(userbot, row):
 	key = row["delivery_id"]
 	status = row["status"]
@@ -1940,6 +1991,7 @@ async def _resume_userbot_delivery(userbot, row):
 			"failed": "⚠️ 资源未能送达(可能被电报完封了)，已退回本项飞行期限。",
 			"uncertain": "⚠️ 跑道未能确认最终送达，已退回本项飞行期限。",
 		}[outcome]
+		await _update_recovery_notice_from_store(key, text)
 		await bot.send_message(row["receiver_id"], text)
 
 
@@ -2065,6 +2117,10 @@ async def _send_all_media_with_bot(
 		nonlocal last_recovery_text
 		if recovery_notice is None:
 			return
+		if data.get("_request_id") and await _update_recovery_notice_from_store(
+			f"{data['_request_id']}.0", stage, item_index,
+		):
+			return
 		current = f"第 {item_index}/{len(items)} 班：{stage}" if item_index else stage
 		footer = "\n请勿重复申请" if item_index else ""
 		icon = "⏳" if item_index else ("✅" if stage == "✅ 班机调度结束" and not recovery_failed else "⚠️")
@@ -2115,6 +2171,19 @@ async def _send_all_media_with_bot(
 			except Exception as exc:
 				print(f"[MEDIA_SEND] recovery notice failed: {exc}", flush=True)
 
+		progress_key = None
+		if recovery_notice is not None and data.get("_request_id"):
+			progress_key = f"{data['_request_id']}.{item['_item_index']}"
+			await received_media_store.record_recovery_progress(
+				progress_key, recovery_notice.chat.id, recovery_notice.message_id, len(items),
+			)
+
+		async def record_outcome(outcome):
+			if progress_key is not None:
+				await received_media_store.record_recovery_progress(
+					progress_key, recovery_notice.chat.id, recovery_notice.message_id, len(items), outcome,
+				)
+
 		async def report_progress(stage):
 			await update_recovery_notice(stage, int(item["_item_index"]))
 
@@ -2140,20 +2209,25 @@ async def _send_all_media_with_bot(
 				await report_progress("⏳ 等候制造厂调度")
 				async with BACKUP_FORWARD_SEND_LOCK:
 					await report_progress("🛠 申请班机恢复")
-					replacement = await _request_x_man(uid, sending_bot)
+					replacement = await _request_x_man(uid, sending_bot, report_progress=report_progress)
 				if replacement:
 					delivered = await deliver(replacement)
 		except Exception as exc:
 			print(f"[MEDIA_SEND] recovery failed for item {item['_item_index']}: {exc}", flush=True)
 		if delivered:
 			recovery_succeeded += 1
+			await record_outcome("sent")
 			await report_progress("✅ 班机已送达")
 		elif item_data.get("_delivery_waiting"):
 			skipped_items.append({**item, "_delivery_state": "refunded" if item_data.get("_delivery_refunded") else "waiting"})
+			if item_data.get("_delivery_refunded"):
+				recovery_failed += 1
+			await record_outcome("failed" if item_data.get("_delivery_refunded") else "waiting")
 			await report_progress("🎫 已退回飞行期限" if item_data.get("_delivery_refunded") else "📡 等待送达确认")
 		else:
 			skipped_items.append(item)
 			recovery_failed += 1
+			await record_outcome("failed")
 			await report_progress("❌ 班机恢复失败")
 
 	async def flush_group() -> None:

@@ -19,7 +19,7 @@ def load(name, ns):
 
 class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def run_case(self, preferred_reply, fallback_reply='file', custom=False,
-                       preferred=22, primary=11, backfill_error=False):
+                       preferred=22, primary=11, backfill_error=False, report_progress=None):
         default = SimpleNamespace(send_message=AsyncMock(), forward_message=AsyncMock())
         active = SimpleNamespace(send_message=AsyncMock(), forward_message=AsyncMock()) if custom else default
         ns = dict(asyncio=asyncio, Bot=object, Message=object, bot=default,
@@ -53,7 +53,7 @@ class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
         ns['_wait_for_x_man_reply_with_bot'] = poll
         if backfill_error:
             active.forward_message.side_effect = RuntimeError('forward rejected')
-        result = await request('uid', active if custom else None)
+        result = await request('uid', active if custom else None, report_progress=report_progress)
         for key in ('X_MAN_PENDING_REPLY', 'X_MAN_PENDING_BOT_ID', 'X_MAN_REPLY_MESSAGE_ID'):
             self.assertIsNone(ns[key])
         return result, active
@@ -76,6 +76,25 @@ class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_backfill_error_keeps_successful_result(self):
         result, _ = await self.run_case('na', backfill_error=True)
+        self.assertEqual(result, 'file')
+
+    async def test_progress_reports_fallback_and_backfill_in_order(self):
+        progress = AsyncMock()
+        result, _ = await self.run_case('na', report_progress=progress)
+        self.assertEqual(result, 'file')
+        stages = [args.args[0] for args in progress.await_args_list]
+        expected = [
+            '🛠 向第二制造厂请求媒体', '⚠️ 第二制造厂未找到媒体',
+            '🔄 切换至原制造厂', '🛠 向原制造厂请求媒体',
+            '✅ 原制造厂已返回媒体', '📦 向第二制造厂补发媒体',
+            '✅ 已向第二制造厂补发媒体',
+        ]
+        positions = [stages.index(stage) for stage in expected]
+        self.assertEqual(positions, sorted(positions))
+
+    async def test_progress_failure_does_not_interrupt_recovery(self):
+        progress = AsyncMock(side_effect=RuntimeError('edit failed'))
+        result, _ = await self.run_case('file', report_progress=progress)
         self.assertEqual(result, 'file')
 
     async def test_both_fail_without_backfill(self):

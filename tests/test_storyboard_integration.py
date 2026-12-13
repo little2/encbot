@@ -399,6 +399,139 @@ class StoryboardTests(unittest.IsolatedAsyncioTestCase):
             return await operation()
         return runtime, bot, message, call
 
+    def external_setup(self, responses):
+        runtime, bot, message, call = self.automatic_setup()
+        handlers = []
+        peer = SimpleNamespace(id=1234, bot=True)
+
+        async def forward(*args):
+            self.assertEqual(args, (-200, 17, peer))
+            self.assertEqual(len(handlers), 1)
+            # Deliver before the forward returns to cover very fast bot replies.
+            for reply in responses:
+                await handlers[0](SimpleNamespace(
+                    message=reply, is_private=True,
+                    chat_id=getattr(reply, 'chat_id', peer.id),
+                    sender_id=getattr(reply, 'sender_id', peer.id),
+                ))
+            return 90
+
+        async def download(reply, file):
+            Image.new('RGB', (42, 24), 'green').save(file, 'JPEG')
+            return file
+
+        client = SimpleNamespace(
+            get_entity=AsyncMock(return_value=peer),
+            add_event_handler=Mock(side_effect=lambda handler, event: handlers.append(handler)),
+            remove_event_handler=Mock(side_effect=handlers.remove),
+            download_media=AsyncMock(side_effect=download),
+        )
+        runtime.userbot.client = client
+        runtime.userbot.forward_stored_message = AsyncMock(side_effect=forward)
+        return runtime, bot, message, call, client, handlers
+
+    @staticmethod
+    def external_image(reply_to=90, **kwargs):
+        return SimpleNamespace(photo=object(), document=None, reply_to_msg_id=reply_to, **kwargs)
+
+    async def test_external_reply_is_cached_and_sent_without_local_rendering(self):
+        reply = self.external_image()
+        runtime, bot, message, call, client, handlers = self.external_setup([reply])
+        result = await runtime.enqueue_video(message, bot=bot, telegram_call=call,
+                                             file_unique_id='uid', send_preview=True)
+        self.assertIsNotNone(result)
+        self.renderer.assert_not_awaited()
+        client.get_entity.assert_awaited_once_with('@DKThumbBot')
+        client.download_media.assert_awaited_once()
+        self.assertIs(client.download_media.await_args.args[0], reply)
+        bot.send_photo.assert_awaited_once()
+        self.assertEqual(handlers, [])
+        with Image.open(result.path) as image:
+            self.assertEqual(image.size, (42, 24))
+        cached = await runtime.wait_for_video_preview(bot_id=99, chat_id=7, file_unique_id='uid')
+        self.assertEqual(cached.path, result.path)
+        await runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id='uid')
+        runtime.userbot.forward_stored_message.assert_awaited_once()
+        self.assertEqual(len(await self.stores.received_media.get_by_file_unique_id('uid')), 1)
+        await runtime.stop()
+
+    async def test_external_reply_must_match_sender_and_original_media(self):
+        text = SimpleNamespace(photo=None, document=None, reply_to_msg_id=90)
+        good = self.external_image()
+        runtime, bot, message, call, client, handlers = self.external_setup([
+            self.external_image(reply_to=89), self.external_image(reply_to=None),
+            self.external_image(sender_id=999), self.external_image(chat_id=999), text, good,
+        ])
+        result = await runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id='uid')
+        self.assertIsNotNone(result)
+        self.assertIs(client.download_media.await_args.args[0], good)
+        self.renderer.assert_not_awaited()
+        self.assertEqual(handlers, [])
+        await runtime.stop()
+
+    async def test_external_image_document_is_accepted(self):
+        reply = SimpleNamespace(photo=None, document=SimpleNamespace(mime_type='image/png'), reply_to_msg_id=90)
+        runtime, bot, message, call, client, handlers = self.external_setup([reply])
+        result = await runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id='uid')
+        self.assertIsNotNone(result)
+        self.renderer.assert_not_awaited()
+        self.assertEqual(handlers, [])
+        await runtime.stop()
+
+    async def test_external_timeout_falls_back_and_removes_listener(self):
+        runtime, bot, message, call, client, handlers = self.external_setup([self.external_image(reply_to=89)])
+        with patch('airport_storyboard.EXTERNAL_THUMB_REPLY_TIMEOUT', 0.01):
+            result = await runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id='uid')
+        self.assertIsNotNone(result)
+        client.download_media.assert_not_awaited()
+        self.renderer.assert_awaited_once()
+        self.assertEqual(handlers, [])
+        await runtime.stop()
+
+    async def test_external_send_failure_and_invalid_image_fall_back(self):
+        for error in ('send', 'image'):
+            with self.subTest(error=error):
+                runtime, bot, message, call, client, handlers = self.external_setup([self.external_image()])
+                if error == 'send':
+                    runtime.userbot.forward_stored_message.side_effect = RuntimeError('unavailable')
+                else:
+                    async def invalid(reply, file):
+                        Path(file).write_bytes(b'not an image')
+                        return file
+                    client.download_media.side_effect = invalid
+                self.renderer.reset_mock()
+                result = await runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id=error)
+                self.assertIsNotNone(result)
+                self.renderer.assert_awaited_once()
+                self.assertEqual(handlers, [])
+                await runtime.stop()
+
+    async def test_cancellation_during_external_wait_cleans_up_without_rendering(self):
+        runtime, bot, message, call, client, handlers = self.external_setup([])
+        forwarded = asyncio.Event()
+
+        async def forward(*args):
+            forwarded.set()
+            return 90
+
+        runtime.userbot.forward_stored_message.side_effect = forward
+        task = runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id='uid')
+        await asyncio.wait_for(forwarded.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(handlers, [])
+        self.renderer.assert_not_awaited()
+        await runtime.stop()
+
+    async def test_first_frame_preview_keeps_local_time_zero_extraction(self):
+        runtime, bot, message, call, client, handlers = self.external_setup([self.external_image()])
+        await runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id='uid', first_frame_only=True)
+        client.get_entity.assert_not_awaited()
+        self.renderer.assert_awaited_once()
+        self.assertEqual(handlers, [])
+        await runtime.stop()
+
     async def test_intro_lookup_returns_only_matching_cached_video_without_sending(self):
         runtime, bot, message, call = self.automatic_setup()
         generated = await runtime.enqueue_video(message, bot=bot, telegram_call=call, file_unique_id='uid')

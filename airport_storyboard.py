@@ -54,6 +54,7 @@ import asyncio
 import logging
 import shutil
 import secrets
+import tempfile
 from io import BytesIO
 from dataclasses import dataclass
 from time import perf_counter
@@ -64,6 +65,7 @@ from aiogram import Bot, F
 from aiogram.filters import Command, CommandObject
 from aiogram.types import BufferedInputFile, FSInputFile, Message
 from PIL import Image
+from telethon import events
 from telethon.errors import FloodWaitError
 
 from media_storyboard import StoryboardConfig, StoryboardResult, StoryboardService
@@ -76,6 +78,8 @@ from utils.telegram_gate import capture_telegram_timing
 from media_storyboard.image_output import jpeg_quality
 
 logger = get_logger(__name__)
+EXTERNAL_THUMB_BOT = "@DKThumbBot"
+EXTERNAL_THUMB_REPLY_TIMEOUT = 10
 
 
 @dataclass(frozen=True)
@@ -493,10 +497,68 @@ class StoryboardIntegration:
         mode = "首帧" if first_frame_only else "分镜"
         extra = " ".join(f"{key}={value}" for key, value in details.items())
         important = any(word in status for word in (
-            "已加入队列", "正在生成预览", "命中缓存", "正在发送预览", "耗时汇总", "失败", "异常", "取消", "服务未就绪",
+            "已加入队列", "正在生成预览", "采用外部分镜", "命中缓存", "正在发送预览", "耗时汇总", "失败", "异常", "取消", "服务未就绪",
         ))
         logger.log(logging.INFO if important else logging.DEBUG, f"[STORYBOARD] {status} bot_id={bot_id} chat_id={chat_id} "
               f"file_unique_id={file_unique_id} mode={mode} {extra}".rstrip())
+
+    async def _request_external_preview(self, chat_id: int, message_id: int,
+                                        options: dict) -> StoryboardResult | None:
+        """Accept only an image replying to this media in DKThumbBot's dialog."""
+        userbot, service = self.userbot, self.service
+        client = getattr(userbot, "client", None)
+        if client is None or service is None:
+            return None
+        try:
+            peer = await asyncio.wait_for(client.get_entity(EXTERNAL_THUMB_BOT), timeout=30)
+            if not getattr(peer, "bot", False):
+                raise ValueError("Thumbnail recipient is not a bot")
+            replies = asyncio.Queue()
+
+            async def receive(event):
+                reply = event.message
+                document = getattr(reply, "document", None)
+                is_image = getattr(reply, "photo", None) or (
+                    document is not None and str(getattr(document, "mime_type", "")).startswith("image/")
+                )
+                if (event.is_private and event.chat_id == peer.id and event.sender_id == peer.id
+                        and is_image and getattr(reply, "reply_to_msg_id", None) is not None):
+                    replies.put_nowait(reply)
+
+            # Subscribe before forwarding: a reply may arrive before the send returns.
+            client.add_event_handler(receive, events.NewMessage(incoming=True, chats=peer))
+            try:
+                forwarded_id = await asyncio.wait_for(
+                    userbot.forward_stored_message(chat_id, message_id, peer), timeout=30,
+                )
+                deadline = asyncio.get_running_loop().time() + EXTERNAL_THUMB_REPLY_TIMEOUT
+                while True:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError()
+                    reply = await asyncio.wait_for(replies.get(), timeout=remaining)
+                    if reply.reply_to_msg_id == forwarded_id:
+                        break
+            finally:
+                client.remove_event_handler(receive)
+
+            with tempfile.TemporaryDirectory(prefix="dkthumb-preview-") as directory:
+                image_path = Path(directory) / "preview"
+                downloaded = await asyncio.wait_for(
+                    client.download_media(reply, file=str(image_path)), timeout=30,
+                )
+                if not downloaded:
+                    raise ValueError("Thumbnail bot image download is empty")
+                return await service.import_preview(Path(downloaded), **options)
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            logger.info("[STORYBOARD] 外部分镜等待超时，回退本地生成 file_unique_id=%s",
+                        options["file_unique_id"])
+        except Exception as exc:
+            logger.warning("[STORYBOARD] 外部分镜不可用，回退本地生成 file_unique_id=%s error=%s",
+                           options["file_unique_id"], type(exc).__name__)
+        return None
 
     async def _send_received_video(self, message, *, bot, telegram_call, file_unique_id,
                                    file_id, as_document, receipt_timeout, first_frame_only, enqueued_at,
@@ -552,14 +614,22 @@ class StoryboardIntegration:
                         self._log_video_status("📥 已收到回执", **context,
                                                  storage_chat_id=chat_id, storage_message_id=message_id,
                                                  elapsed_s=timings["receipt_s"])
-                        stage = "生成预览"
+                        if not first_frame_only:
+                            stage = "等待外部分镜"
+                            stage_started = perf_counter()
+                            result = await self._request_external_preview(chat_id, message_id, options)
+                            timings["external_s"] = f"{perf_counter() - stage_started:.3f}"
+                            if result is not None:
+                                self._log_video_status("✅ 采用外部分镜", **context, source=EXTERNAL_THUMB_BOT)
+                        stage = "生成预览" if result is None else "外部分镜就绪"
                         stage_started = perf_counter()
-                        self._log_video_status("🎞 正在生成预览", **context)
-                        result = await service.generate_from_storage(chat_id, message_id, **options)
-                        timings["render_s"] = f"{perf_counter() - stage_started:.3f}"
+                        if result is None:
+                            self._log_video_status("🎞 正在生成预览", **context)
+                            result = await service.generate_from_storage(chat_id, message_id, **options)
+                            timings["render_s"] = f"{perf_counter() - stage_started:.3f}"
                         self._log_video_status("✅ 预览已就绪", **context,
                                                  cache_hit=result.cache_hit, fetched_bytes=result.fetched_bytes,
-                                                 elapsed_s=timings["render_s"])
+                                                 elapsed_s=timings.get("render_s", timings.get("external_s")))
             else:
                 self._log_video_status("💾 命中缓存，跳过生成队列", **context)
             if not send_preview:

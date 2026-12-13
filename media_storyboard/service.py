@@ -813,6 +813,34 @@ class StoryboardService:
             return None
         return StoryboardResult(cached, key, True, cached.name, cached.stat().st_size, 0)
 
+    async def import_preview(
+        self, image_path: Path, *, file_unique_id: str, count: int = 16, cols: int = 4,
+        width: int = 1920, theme: str = "potplayer", lang: str = "zh", watermark: str = "",
+        first_frame_only: bool = False,
+    ) -> StoryboardResult:
+        """Validate an external preview and cache it under the normal video key."""
+        from PIL import Image
+
+        key = self.cache.make_key(
+            file_unique_id=file_unique_id, filename="", count=count, cols=cols,
+            width=width, theme=theme, lang=normalize_lang(lang), watermark=watermark,
+            first_frame_only=first_frame_only,
+        )
+
+        def store():
+            # Decode the actual image, rather than trusting Telegram's MIME type.
+            with Image.open(image_path) as image:
+                image.load()
+                if image.format in {"JPEG", "PNG"}:
+                    return self.cache.put(key, image_path)
+                with tempfile.TemporaryDirectory(prefix="external-preview-") as directory:
+                    normalized = Path(directory) / "preview.png"
+                    image.convert("RGB").save(normalized, "PNG")
+                    return self.cache.put(key, normalized)
+
+        cached = await self._run_blocking(store)
+        return StoryboardResult(cached, key, False, cached.name, cached.stat().st_size, 0)
+
     async def generate_from_storage(
         self,
         storage_chat_id: int,

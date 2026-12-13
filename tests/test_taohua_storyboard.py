@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 from io import BytesIO
-from aiogram.types import BufferedInputFile, FSInputFile, ReplyKeyboardRemove
+from aiogram.types import BufferedInputFile, FSInputFile, ReplyKeyboardRemove, Message
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 
 
@@ -94,13 +94,14 @@ class IntroFeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.bot = SimpleNamespace(delete_message=AsyncMock(side_effect=delete))
         self.message = SimpleNamespace(chat=SimpleNamespace(id=7),
                                        answer=AsyncMock(side_effect=answer))
-        self.namespace = dict(Message=object, bot=self.bot,
+        self.namespace = dict(Message=Message, bot=self.bot, asyncio=asyncio,
+                              TelegramRetryAfter=TelegramRetryAfter, TelegramBadRequest=TelegramBadRequest,
                               ReplyKeyboardRemove=ReplyKeyboardRemove,
                               _telegram_call_with_retry=call)
         path = Path(__file__).resolve().parents[1] / 'main_taohua.py'
         tree = ast.parse(path.read_text())
         nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
-                 and node.name == '_acknowledge_intro']
+                 and node.name in {'_acknowledge_intro', '_update_intro_progress'}]
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), self.namespace)
         self.acknowledge = self.namespace['_acknowledge_intro']
 
@@ -137,10 +138,11 @@ class IntroFeedbackTests(unittest.IsolatedAsyncioTestCase):
             CopyTextButton=CopyTextButton, _prepare_intro_thumbnail=prepare, _ask_intro=AsyncMock(),
         )
         path = Path(__file__).resolve().parents[1] / 'main_taohua.py'
-        node = next(node for node in ast.parse(path.read_text()).body
-                    if isinstance(node, ast.AsyncFunctionDef) and node.name == 'on_intro_text')
-        node.decorator_list = []
-        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), self.namespace)
+        nodes = [node for node in ast.parse(path.read_text()).body
+                 if isinstance(node, ast.AsyncFunctionDef) and node.name in {'on_intro_text', '_publish_intro'}]
+        for node in nodes:
+            node.decorator_list = []
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), self.namespace)
         data = dict(prompt_message_id=42, file_type='video', file_id='video-id')
         state = SimpleNamespace(get_data=AsyncMock(return_value=data))
         self.message.from_user = SimpleNamespace(id=8)
@@ -154,6 +156,76 @@ class IntroFeedbackTests(unittest.IsolatedAsyncioTestCase):
         await self.namespace['on_intro_text'](self.message, state)
         self.assertEqual(self.events, [])
         self.namespace['_ask_intro'].assert_awaited_once()
+
+    async def test_progress_changes_every_three_seconds_until_cancelled(self):
+        progress = SimpleNamespace(edit_text=AsyncMock())
+        sleeps = asyncio.Queue()
+        ticks = asyncio.Queue()
+
+        async def sleep(seconds):
+            await sleeps.put(seconds)
+            await ticks.get()
+
+        self.namespace['asyncio'] = SimpleNamespace(
+            sleep=sleep, get_running_loop=asyncio.get_running_loop)
+        task = asyncio.create_task(self.namespace['_update_intro_progress'](progress))
+        try:
+            self.assertEqual(await asyncio.wait_for(sleeps.get(), 1), 3)
+            for count in (1, 2):
+                ticks.put_nowait(None)
+                # The next sleep means the preceding edit has completed.
+                self.assertEqual(await asyncio.wait_for(sleeps.get(), 1), 3)
+                self.assertEqual(progress.edit_text.await_count, count)
+            texts = [call.args[0] for call in progress.edit_text.await_args_list]
+            self.assertNotEqual(texts[0], texts[1])
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(progress.edit_text.await_count, 2)
+
+    async def test_handler_stops_progress_on_success_failure_and_cancellation(self):
+        path = Path(__file__).resolve().parents[1] / 'main_taohua.py'
+        node = next(node for node in ast.parse(path.read_text()).body
+                    if isinstance(node, ast.AsyncFunctionDef) and node.name == 'on_intro_text')
+        node.decorator_list = []
+        self.namespace.update(
+            FSMContext=object, blacklist_store=SimpleNamespace(is_blocked=AsyncMock(return_value=False)),
+            INTRO_MIN_LEN=2, INTRO_MAX_LEN=100, censor=SimpleNamespace(check_content=lambda text: 'allowed'),
+        )
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), self.namespace)
+        self.message.from_user = SimpleNamespace(id=8)
+        self.message.reply_to_message = SimpleNamespace(message_id=42)
+        self.message.text = '介绍内容'
+        state = SimpleNamespace(get_data=AsyncMock(return_value=dict(prompt_message_id=42)))
+        for error in (None, RuntimeError('publish failed'), asyncio.CancelledError()):
+            with self.subTest(error=error):
+                progress = SimpleNamespace(edit_text=AsyncMock())
+                self.message.answer = AsyncMock(return_value=progress)
+                started, stopped = asyncio.Event(), asyncio.Event()
+
+                async def update(message):
+                    started.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        stopped.set()
+
+                async def publish(*args):
+                    await started.wait()
+                    if error is not None:
+                        raise error
+                    return '✅ 投稿已发布，感谢分享！'
+
+                self.namespace.update(_update_intro_progress=update, _publish_intro=publish)
+                if error is None:
+                    await self.namespace['on_intro_text'](self.message, state)
+                    self.assertIn('已发布', progress.edit_text.await_args.args[0])
+                else:
+                    with self.assertRaises(type(error)):
+                        await self.namespace['on_intro_text'](self.message, state)
+                    self.assertIn('已中断', progress.edit_text.await_args.args[0])
+                self.assertTrue(stopped.is_set())
 
 
 class IntroStoryboardTests(unittest.IsolatedAsyncioTestCase):

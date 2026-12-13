@@ -446,7 +446,7 @@ async def _ask_intro(message: Message, state: FSMContext, text: str) -> None:
 	await state.update_data(prompt_message_id=prompt.message_id)
 
 
-async def _acknowledge_intro(message: Message, data: dict) -> None:
+async def _acknowledge_intro(message: Message, data: dict) -> Message | None:
 	"""先移除强制回复提示，再反馈投稿已进入处理流程。"""
 	prompt_id = data.get("prompt_message_id")
 	if prompt_id:
@@ -459,7 +459,7 @@ async def _acknowledge_intro(message: Message, data: dict) -> None:
 		except Exception as exc:
 			print(f"[ENCODED_FORWARD] delete intro prompt failed: {exc}", flush=True)
 	try:
-		await _telegram_call_with_retry(
+		return await _telegram_call_with_retry(
 			"acknowledge intro submission",
 			lambda: message.answer(
 				"✅ 已收到介绍，正在准备预览并发布，请稍候。",
@@ -469,6 +469,28 @@ async def _acknowledge_intro(message: Message, data: dict) -> None:
 		)
 	except Exception as exc:
 		print(f"[ENCODED_FORWARD] acknowledge intro failed: {exc}", flush=True)
+
+
+async def _update_intro_progress(progress: Message) -> None:
+	"""编辑同一条提示，让等待期间每三秒有一次可见变化。"""
+	started = asyncio.get_running_loop().time()
+	icons = ("⏳", "⌛")
+	step = 0
+	while True:
+		await asyncio.sleep(3)
+		elapsed = int(asyncio.get_running_loop().time() - started)
+		try:
+			await progress.edit_text(
+				f"{icons[step % len(icons)]} 正在准备预览并发布，已等待 {elapsed} 秒，请稍候。"
+			)
+		except TelegramRetryAfter as exc:
+			await asyncio.sleep(exc.retry_after)
+		except TelegramBadRequest:
+			# 提示被删除等情况下，停止动画，不影响投稿。
+			return
+		except Exception as exc:
+			print(f"[ENCODED_FORWARD] update intro progress failed: {exc}", flush=True)
+		step += 1
 
 
 def _extract_media_dict(message: Message) -> dict:
@@ -1236,7 +1258,30 @@ async def on_intro_text(message: Message, state: FSMContext) -> None:
 	else:
 		print(f"[ENCODED_FORWARD] message passed: {text}, check_result={check_result}")
 
-	await _acknowledge_intro(message, data)
+	progress = await _acknowledge_intro(message, data)
+	progress_task = (
+		asyncio.create_task(_update_intro_progress(progress), name="intro-progress")
+		if progress is not None else None
+	)
+	final_text = "⚠️ 投稿处理已中断，请稍后重试。"
+	try:
+		final_text = await _publish_intro(message, state, text, data)
+	finally:
+		if progress_task is not None:
+			progress_task.cancel()
+			try:
+				await progress_task
+			except asyncio.CancelledError:
+				pass
+		if progress is not None:
+			try:
+				await progress.edit_text(final_text)
+			except Exception as exc:
+				print(f"[ENCODED_FORWARD] finish intro progress failed: {exc}", flush=True)
+
+
+async def _publish_intro(message: Message, state: FSMContext, text: str, data: dict) -> str:
+	"""处理投稿，返回等待提示的最终状态。"""
 
 	selected_tags = data.get("tags", [])
 	tags_string = " ".join(
@@ -1309,11 +1354,11 @@ async def on_intro_text(message: Message, state: FSMContext) -> None:
 	except Exception as exc:
 		print(f"[RECEIVED_MEDIA] 桃花投稿占用失败: {exc}", flush=True)
 		await message.reply("❌ 无法记录本次投稿，请稍后重试。")
-		return
+		return "❌ 无法记录本次投稿，请稍后重试。"
 	if batch_id is None:
 		await state.clear()
 		await message.reply("此媒体已经收过或正在处理中，请勿重复上传。")
-		return
+		return "此媒体已经收过或正在处理中，请勿重复上传。"
 	
 	try:
 		post_item = await _telegram_call_with_retry(
@@ -1336,7 +1381,7 @@ async def on_intro_text(message: Message, state: FSMContext) -> None:
 		)
 	except Exception as exc:
 		await _handle_intro_publish_failure(message, state, batch_id, exc)
-		return
+		return "❌ 发布失败，请稍后再试一次。"
 
 	recorded = await _record_taohua_upload(
 		batch_id=batch_id,
@@ -1357,7 +1402,7 @@ async def on_intro_text(message: Message, state: FSMContext) -> None:
 				f"[RECEIVED_MEDIA] notify transaction failure failed: {reply_exc}",
 				flush=True,
 			)
-		return
+		return "⚠️ 内容已发布，但数据库记录失败。请勿重复投稿，并联系管理员处理。"
 
 	# 将 post_item 置顶（带节流，见 _pin_intro_post）
 	await _pin_intro_post(post_item.message_id)
@@ -1486,6 +1531,7 @@ async def on_intro_text(message: Message, state: FSMContext) -> None:
 		# )
 	except Exception as exc:
 		print(f"[ENCODED_FORWARD] membership reward failed: {exc}", flush=True)
+	return "✅ 投稿已发布，感谢分享！"
 
 
 

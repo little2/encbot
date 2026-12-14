@@ -7688,6 +7688,26 @@ async def on_media(message: Message) -> None:
 		print(f"file_type={file_type}, file_id={file_id}", flush=True)
 
 		file_unique_id = _extract_media_unique_id(message)
+
+		if file_type == "photo":
+			parse_text = _extract_takeoff_code(message)
+			if not parse_text:
+				parse_text = text
+				START = "⟦["
+				END = "]⟧"
+				pattern = re.escape(START) + r"(.*?)" + re.escape(END)
+				matches = re.findall(pattern, text, flags=re.S)
+				for item in matches:
+					parse_text = item.strip()
+					break
+			reader_user_id = int(message.from_user.id)
+			result = await on_takeoff_fly(reader_user_id, parse_text, message=message)
+			if not result["ok"]:
+				await message.reply(result["answer"]["text"], parse_mode=None)
+			# 成功时已发送媒体和扣时通知，私聊无需执行 callback 的跳转。
+			return
+
+
 	except ValueError as exc:
 		await message.reply(f"❌ 无法识别媒体: {exc}")
 		return

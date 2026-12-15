@@ -1662,7 +1662,7 @@ async def _request_x_man(
 		for target_id in targets:
 			factory = "第二制造厂" if target_id == preferred_id else "原制造厂"
 			if preferred_failed:
-				await report("🔄 切换至原制造厂")
+				await report("🔄 切换至原厂")
 			pending_reply = asyncio.get_running_loop().create_future()
 			X_MAN_PENDING_REPLY = pending_reply if active_bot is bot else None
 			X_MAN_PENDING_FILE_UNIQUE_ID = file_unique_id
@@ -1856,7 +1856,7 @@ async def _upload_userbot_backup(userbot, job, report):
 				pass
 		if await known_receipt():
 			return True
-		await report("🗼 调度备用班机")
+		await report("🗼 调度备用班机4️⃣")
 		stock_location = await _request_stock_backup(userbot, job, report)
 		if stock_location or await known_receipt():
 			return True
@@ -1903,7 +1903,7 @@ async def _request_backup_man(
 		if report_progress is not None:
 			await report_progress(stage)
 
-	await report("🔎 调度停机坪班机")
+	await report("🔎 调度停机坪班机2️⃣")
 	userbot = active_userbot
 	if userbot is None or not userbot.user_id:
 		return None
@@ -1924,7 +1924,7 @@ async def _request_backup_man(
 		if candidate and (accept_file_id is None or await accept_file_id(candidate)):
 			return candidate
 
-	await report("🗼 申请塔台支援")
+	await report("🗼 申请塔台支援3️⃣")
 	job = await received_media_store.reserve_backup(
 		bot.id, userbot.user_id, {**item_data, "file_unique_id": uid},
 	)
@@ -2019,9 +2019,10 @@ async def _resume_userbot_delivery(userbot, row):
 	except Exception as exc:
 		print(f"[USERBOT_DELIVERY] {key}: {exc}", flush=True)
 	if await received_media_store.settle_delivery(key, outcome, status):
+	
 		text = {
 			"sent": "✅ 等待恢复的资源已送达，使用原申请预留的飞行期限。",
-			"failed": "⚠️ 资源未能送达(可能被电报完封了)，已退回本项飞行期限。",
+			"failed": "⚠️ 资源获取失败，已退回本项飞行期限。\n\n🎈 更多细节请见 https://telegra.ph/zfly-10-27 ",
 			"uncertain": "⚠️ 跑道未能确认最终送达，已退回本项飞行期限。",
 		}[outcome]
 		await _update_recovery_notice_from_store(key, text)
@@ -2228,7 +2229,7 @@ async def _send_all_media_with_bot(
 						id=f"{data['_request_id']}.{item['_item_index']}", receiver_id=chat_id,
 						runway_id=sending_bot.id, deadline=data["_deadline"], minutes=MEDIA_VIEW_CONSUMPTION_MINUTES,
 					)
-				await report_progress("⏳ 等候塔台调度")
+				await report_progress("⏳ 等候塔台调度1️⃣")
 				async with BACKUP_FORWARD_SEND_LOCK:
 					delivered = bool(await _request_backup_man(
 						item_data, sending_bot, report_progress=report_progress, accept_file_id=deliver,

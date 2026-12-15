@@ -7732,11 +7732,12 @@ async def on_media(message: Message) -> None:
 					parse_text = item.strip()
 					break
 			reader_user_id = int(message.from_user.id)
-			result = await on_takeoff_fly(reader_user_id, parse_text, message=message)
-			if not result["ok"]:
-				await message.reply(result["answer"]["text"], parse_mode=None)
-			# 成功时已发送媒体和扣时通知，私聊无需执行 callback 的跳转。
-			return
+			if parse_text:
+				result = await on_takeoff_fly(reader_user_id, parse_text, message=message)
+				if not result["ok"]:
+					await message.reply(result["answer"]["text"], parse_mode=None)
+				# 成功时已发送媒体和扣时通知，私聊无需执行 callback 的跳转。
+				return
 
 
 	except ValueError as exc:
@@ -7811,8 +7812,13 @@ async def on_media(message: Message) -> None:
 			return
 
 		caption_content = str(media_info.get("content", "") or "").strip()
-		if caption_content and not session.get("batch_content"):
-			session["batch_content"] = caption_content
+
+		# 如果是管理者
+		is_admin = message.from_user.id in ADMIN_USER_IDS
+		if is_admin:
+			if caption_content and not session.get("batch_content"):
+				session["batch_content"] = caption_content
+
 		media_tags = _normalize_tag_list(media_info.get("tag_dic", []))
 		if media_tags:
 			session["tag_dic"] = _ordered_tags(

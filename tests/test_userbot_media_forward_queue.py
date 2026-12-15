@@ -1,13 +1,15 @@
 import ast
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from telethon.errors import FloodWaitError
 
-from shared_config import SharedConfig
+from utils.airport_async_stores import create_airport_stores
 from utils.userbot_media_forward import PrivateMediaForwardQueue
 
 
@@ -120,33 +122,112 @@ class PrivateMediaForwardQueueTests(unittest.IsolatedAsyncioTestCase):
         store.complete_backup.assert_awaited_once_with(job, 10, 1)
 
 
-class StockDestinationTests(unittest.TestCase):
-    def setUp(self):
+class StockDestinationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.stores = await create_airport_stores(
+            backend="sqlite", sqlite_path=Path(directory.name) / "airport.sqlite3")
+        self.addAsyncCleanup(self.stores.close)
         source = Path(__file__).resolve().parents[1] / "main_airport.py"
         tree = ast.parse(source.read_text())
-        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name in {"_get_stock_bot_settings", "_get_stock_forward_destination"}]
-        self.namespace = {"SharedConfig": SharedConfig, "Any": object}
+        functions = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
+                     and node.name in {"_get_stock_bot_settings", "_get_stock_forward_destination", "_replace_unavailable_stock_bot"}]
+        self.clock = Mock(return_value=100.0)
+        self.namespace = {"database_stores": self.stores, "Any": object,
+                          "app_now": lambda: datetime.fromtimestamp(1700000000, timezone.utc),
+                          "monotonic": self.clock, "STOCK_BOT_SETTINGS_CACHE": None,
+                          "STOCK_BOT_SETTINGS_CACHE_EXPIRES_AT": 0.0,
+                          "STOCK_BOT_SETTINGS_CACHE_TTL_SECONDS": 60.0,
+                          "STOCK_BOT_SETTINGS_CACHE_LOCK": asyncio.Lock()}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), self.namespace)
 
-    def destination(self, data):
-        with patch.object(SharedConfig, "_loaded", True), patch.object(SharedConfig, "_data", data):
-            return self.namespace["_get_stock_forward_destination"]()
+    async def insert_bot(self, bot_id, username, status="used", category="stock", created_at=1):
+        async with self.stores._database.transaction(write=True) as conn:
+            await conn.execute("""
+                INSERT INTO managed_bots
+                    (bot_id, bot_token, bot_username, bot_status, bot_category, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $6)
+            """, bot_id, f"{bot_id}:test", username, status, category, created_at)
 
-    def test_missing_or_empty_stock_disables_forwarding(self):
-        for data in ({}, {"bot": {}}, {"bot": {"stock": {}}}, {"bot": {"stock": None}},
-                     {"bot": {"stock": {"first": {}}}},
-                     {"bot": {"stock": {"first": {"bot_name": "  "}}}},
-                     {"bot": {"stock": {"first": {"bot_name": None}}}}):
-            with self.subTest(data=data):
-                self.assertEqual(self.destination(data), "")
+    async def test_missing_or_empty_stock_disables_forwarding(self):
+        await self.insert_bot(1, "freebot", status="free")
+        await self.insert_bot(2, "towerbot", category="tower")
+        self.assertEqual(await self.namespace["_get_stock_bot_settings"](), {})
+        self.assertEqual(await self.namespace["_get_stock_forward_destination"](), "")
+        await self.insert_bot(3, "  ")
+        self.assertEqual(await self.namespace["_get_stock_forward_destination"](), "")
 
-    def test_uses_first_entry_and_normalizes_username(self):
-        for name in ("stock3548bot", " @stock3548bot "):
-            with self.subTest(name=name):
-                data = {"bot": {"stock": {"first": {"bot_name": name},
-                                          "second": {"bot_name": "otherbot"}}}}
-                self.assertEqual(self.destination(data), "@stock3548bot")
+    async def test_uses_latest_used_stock_and_normalizes_username(self):
+        await self.insert_bot(1, "olderbot", created_at=1)
+        await self.insert_bot(2, " @stock3548bot ", created_at=2)
+        await self.insert_bot(3, "freebot", status="free", created_at=3)
+        await self.insert_bot(4, "towerbot", category="tower", created_at=4)
+        settings = await self.namespace["_get_stock_bot_settings"]()
+        self.assertEqual(settings, {"bot_name": " @stock3548bot ", "bot_token": "2:test"})
+        self.assertEqual(await self.namespace["_get_stock_forward_destination"](), "@stock3548bot")
+
+    async def test_cache_refreshes_after_expiry_and_returns_independent_settings(self):
+        await self.insert_bot(1, "firstbot", created_at=1)
+        get_settings = self.namespace["_get_stock_bot_settings"]
+        with patch.object(self.stores._database, "transaction",
+                          wraps=self.stores._database.transaction) as transaction:
+            settings = await get_settings()
+            settings["bot_name"] = "changed"
+            self.clock.return_value = 159.0
+            self.assertEqual((await get_settings())["bot_name"], "firstbot")
+            self.assertEqual(transaction.call_count, 1)
+        await self.insert_bot(2, "secondbot", created_at=2)
+        self.clock.return_value = 160.0
+        self.assertEqual((await get_settings())["bot_name"], "secondbot")
+
+    async def test_concurrent_reads_share_one_query_including_empty_result(self):
+        get_settings = self.namespace["_get_stock_bot_settings"]
+        with patch.object(self.stores._database, "transaction",
+                          wraps=self.stores._database.transaction) as transaction:
+            results = await asyncio.gather(*(get_settings() for _ in range(10)))
+            self.assertEqual(results, [{}] * 10)
+            self.assertEqual(await get_settings(), {})
+            self.assertEqual(transaction.call_count, 1)
+        await self.insert_bot(1, "newbot")
+        self.clock.return_value = 160.0
+        self.assertEqual((await get_settings())["bot_name"], "newbot")
+
+    async def test_ban_updates_only_matching_token_and_refreshes_cache(self):
+        await self.insert_bot(1, "olderbot", created_at=1)
+        await self.insert_bot(2, "latestbot", created_at=2)
+        get_settings = self.namespace["_get_stock_bot_settings"]
+        self.assertEqual((await get_settings())["bot_token"], "2:test")
+        await self.namespace["_replace_unavailable_stock_bot"]("2:test")
+        async with self.stores._database.transaction() as conn:
+            rows = await conn.fetch("SELECT bot_id, bot_status, updated_at FROM managed_bots ORDER BY bot_id")
+        self.assertEqual(rows[0]["bot_status"], "used")
+        self.assertEqual(rows[1]["bot_status"], "ban")
+        self.assertEqual(rows[1]["updated_at"], 1700000000)
+        self.assertEqual((await get_settings())["bot_token"], "1:test")
+
+    async def test_ban_promotes_one_used_runway_and_caches_selected_bot(self):
+        await self.insert_bot(1, "stockbot", created_at=10)
+        await self.insert_bot(2, "olderrunway", category="runway", created_at=1)
+        await self.insert_bot(3, "selectedrunway", category="runway", created_at=2)
+        await self.insert_bot(4, "freerunway", status="free", category="runway", created_at=20)
+        await self.insert_bot(5, "otherstock", created_at=5)
+        get_settings = self.namespace["_get_stock_bot_settings"]
+        await get_settings()
+        await self.namespace["_replace_unavailable_stock_bot"]("1:test")
+        with patch.object(self.stores._database, "transaction",
+                          wraps=self.stores._database.transaction) as transaction:
+            self.assertEqual(await get_settings(), {"bot_name": "selectedrunway", "bot_token": "3:test"})
+            transaction.assert_not_called()
+        # Repeated failures from the old token must not promote another runway.
+        await self.namespace["_replace_unavailable_stock_bot"]("1:test")
+        async with self.stores._database.transaction() as conn:
+            rows = await conn.fetch("SELECT bot_id, bot_category, bot_status FROM managed_bots ORDER BY bot_id")
+        self.assertEqual(rows[0]["bot_status"], "ban")
+        self.assertEqual(rows[1]["bot_category"], "runway")
+        self.assertEqual(rows[2]["bot_category"], "stock")
+        self.assertEqual(rows[2]["bot_status"], "used")
+        self.assertEqual(rows[3]["bot_category"], "runway")
 
 
 if __name__ == "__main__":

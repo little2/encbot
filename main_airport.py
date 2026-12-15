@@ -58,6 +58,7 @@ from aiogram.exceptions import (
 	TelegramNetworkError,
 	TelegramNotFound,
 	TelegramRetryAfter,
+	TelegramUnauthorizedError,
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import BaseFilter, Command, CommandObject
@@ -488,6 +489,10 @@ MEDIA_QUEUE: asyncio.Queue[tuple[Message, dict[str, Any]]] = asyncio.Queue(maxsi
 MEDIA_FORWARD_QUEUE: asyncio.Queue[MediaForwardTask] = asyncio.Queue(maxsize=200)
 active_userbot: Any = None
 userbot_stock_forward_queue: Any = None
+STOCK_BOT_SETTINGS_CACHE_TTL_SECONDS = 3600.0
+STOCK_BOT_SETTINGS_CACHE: dict[str, Any] | None = None
+STOCK_BOT_SETTINGS_CACHE_EXPIRES_AT = 0.0
+STOCK_BOT_SETTINGS_CACHE_LOCK = asyncio.Lock()
 MEDIA_WORKER_COUNT = 3
 MEDIA_FORWARD_INTERVAL_SECONDS = 2.0
 MEDIA_FORWARD_MAX_ATTEMPTS = 3
@@ -1749,34 +1754,59 @@ async def _forward_userbot_media(
 
 async def _request_stock_backup(userbot, job, report):
 	"""Try the existing file reference with stock and confirm userbot receipt."""
-	settings = _get_stock_bot_settings()
-	token = settings.get("bot_token")
-	if not isinstance(token, str) or not token.strip() or not job.get("file_id"):
+	attempted_tokens: set[str] = set()
+	while True:
+		settings = await _get_stock_bot_settings()
+		token = settings.get("bot_token")
+
+
+		stock_bot_name = settings.get("bot_name")
+
+
+		if not isinstance(token, str) or not token.strip() or not job.get("file_id"):
+			return None
+		if token.strip() in attempted_tokens:
+			return None
+		attempted_tokens.add(token.strip())
+		try:
+			await report("📦 联系机库支援")
+			async with SEND_BOT_CACHE.use(token.strip()) as stock_bot:
+				uid = job["file_unique_id"]
+				sticker_uid = uid if job["file_type"] == "sticker" else None
+				async with userbot.observe_bot_upload(stock_bot.id, job["receipt_tag"], sticker_uid) as receipt:
+					if not await received_media_store.begin_backup_send(job):
+						return None
+					message = await asyncio.wait_for(_send_media_with_bot(
+						stock_bot, job["file_type"], job["file_id"], job["userbot_id"],
+						False, False, caption=job["receipt_tag"],
+					), timeout=30)
+					if message is None or _extract_media_unique_id(message) != uid:
+						return None
+					try:
+						return await asyncio.wait_for(asyncio.shield(receipt), BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
+					except TimeoutError:
+						return await asyncio.wait_for(userbot.find_bot_upload(
+							stock_bot.id, settings.get("bot_name"), job["receipt_tag"],
+							sticker_uid, job.get("since") or job["first_attempt"],
+						), timeout=10)
+		except Exception as exc:
+			if isinstance(exc, TelegramUnauthorizedError):
+				await _replace_unavailable_stock_bot(token.strip())
+
+				bot_text = f"❗️ STOCK_BOT: {stock_bot_name} 已经被冻结"
+				await _telegram_call_with_retry(
+					"send scheduled inactive cleanup status",
+					lambda: ControlPanel(SharedConfig.get_all()).send(
+						message_text=bot_text,
+					),
+				)
+
+
+				print("[STOCK_BACKUP] stock bot token is invalid or unauthorized", flush=True)
+				continue
+			else:
+				print(f"[STOCK_BACKUP] request failed: {type(exc).__name__}", flush=True)
 		return None
-	try:
-		await report("📦 联系机库支援")
-		async with SEND_BOT_CACHE.use(token.strip()) as stock_bot:
-			uid = job["file_unique_id"]
-			sticker_uid = uid if job["file_type"] == "sticker" else None
-			async with userbot.observe_bot_upload(stock_bot.id, job["receipt_tag"], sticker_uid) as receipt:
-				if not await received_media_store.begin_backup_send(job):
-					return None
-				message = await asyncio.wait_for(_send_media_with_bot(
-					stock_bot, job["file_type"], job["file_id"], job["userbot_id"],
-					False, False, caption=job["receipt_tag"],
-				), timeout=30)
-				if message is None or _extract_media_unique_id(message) != uid:
-					return None
-				try:
-					return await asyncio.wait_for(asyncio.shield(receipt), BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
-				except TimeoutError:
-					return await asyncio.wait_for(userbot.find_bot_upload(
-						stock_bot.id, settings.get("bot_name"), job["receipt_tag"],
-						sticker_uid, job.get("since") or job["first_attempt"],
-					), timeout=10)
-	except Exception as exc:
-		print(f"[STOCK_BACKUP] request failed: {type(exc).__name__}", flush=True)
-	return None
 
 
 async def _upload_userbot_backup(userbot, job, report):
@@ -9555,17 +9585,65 @@ async def _prepare_airport_groups() -> None:
 		)
 
 
-def _get_stock_bot_settings() -> dict[str, Any]:
-	try:
-		stock_settings = SharedConfig.get_setting_dict("bot", "stock")
-	except (KeyError, ValueError):
-		return {}
-	stock_bot = next(iter(stock_settings.values()), None)
-	return stock_bot if isinstance(stock_bot, dict) else {}
+async def _replace_unavailable_stock_bot(token: str) -> None:
+	global STOCK_BOT_SETTINGS_CACHE, STOCK_BOT_SETTINGS_CACHE_EXPIRES_AT
+	async with STOCK_BOT_SETTINGS_CACHE_LOCK:
+		table = "public.managed_bots" if database_stores.backend == "postgresql" else "managed_bots"
+		lock_clause = "FOR UPDATE SKIP LOCKED" if database_stores.backend == "postgresql" else ""
+		async with database_stores._database.transaction(write=True) as conn:
+			now = int(app_now().timestamp())
+			banned_bot = await conn.fetchrow(f"""
+				UPDATE {table} SET bot_status = 'ban', updated_at = $1
+				WHERE bot_token = $2 AND bot_status = 'used' AND bot_category = 'stock'
+				RETURNING bot_id
+			""", now, token)
+			if banned_bot is None:
+				return
+			replacement = await conn.fetchrow(f"""
+				UPDATE {table} SET bot_category = 'stock', updated_at = $1
+				WHERE bot_id = (
+					SELECT bot_id FROM {table}
+					WHERE bot_category = 'runway' AND bot_status = 'used'
+					ORDER BY created_at DESC, bot_id DESC
+					LIMIT 1 {lock_clause}
+				)
+				RETURNING bot_username, bot_token
+			""", now)
+		if replacement is not None:
+			STOCK_BOT_SETTINGS_CACHE = {
+				"bot_name": replacement["bot_username"], "bot_token": replacement["bot_token"],
+			}
+			STOCK_BOT_SETTINGS_CACHE_EXPIRES_AT = monotonic() + STOCK_BOT_SETTINGS_CACHE_TTL_SECONDS
+		elif STOCK_BOT_SETTINGS_CACHE is not None and STOCK_BOT_SETTINGS_CACHE.get("bot_token") == token:
+			STOCK_BOT_SETTINGS_CACHE = None
+			STOCK_BOT_SETTINGS_CACHE_EXPIRES_AT = 0.0
 
 
-def _get_stock_forward_destination() -> str:
-	stock_bot = _get_stock_bot_settings()
+async def _get_stock_bot_settings() -> dict[str, Any]:
+	global STOCK_BOT_SETTINGS_CACHE, STOCK_BOT_SETTINGS_CACHE_EXPIRES_AT
+	if STOCK_BOT_SETTINGS_CACHE is not None and monotonic() < STOCK_BOT_SETTINGS_CACHE_EXPIRES_AT:
+		return dict(STOCK_BOT_SETTINGS_CACHE)
+	async with STOCK_BOT_SETTINGS_CACHE_LOCK:
+		if STOCK_BOT_SETTINGS_CACHE is not None and monotonic() < STOCK_BOT_SETTINGS_CACHE_EXPIRES_AT:
+			return dict(STOCK_BOT_SETTINGS_CACHE)
+		table = "public.managed_bots" if database_stores.backend == "postgresql" else "managed_bots"
+		async with database_stores._database.transaction() as conn:
+			stock_bot = await conn.fetchrow(f"""
+				SELECT * FROM {table}
+				WHERE bot_status = 'used' AND bot_category = 'stock'
+				ORDER BY created_at DESC
+				LIMIT 1
+			""")
+		STOCK_BOT_SETTINGS_CACHE = (
+			{"bot_name": stock_bot["bot_username"], "bot_token": stock_bot["bot_token"]}
+			if stock_bot is not None else {}
+		)
+		STOCK_BOT_SETTINGS_CACHE_EXPIRES_AT = monotonic() + STOCK_BOT_SETTINGS_CACHE_TTL_SECONDS
+		return dict(STOCK_BOT_SETTINGS_CACHE)
+
+
+async def _get_stock_forward_destination() -> str:
+	stock_bot = await _get_stock_bot_settings()
 	bot_name = stock_bot.get("bot_name")
 	if not isinstance(bot_name, str):
 		return ""
@@ -9595,7 +9673,7 @@ async def _on_userbot_message(event) -> None:
 	caption = str(event.message.raw_text or "").strip()
 	is_backup_sender = event.sender_id == bot.id and event.chat_id == bot.id
 	if not is_backup_sender:
-		stock_token = _get_stock_bot_settings().get("bot_token")
+		stock_token = (await _get_stock_bot_settings()).get("bot_token")
 		stock_id = stock_token.strip().partition(":")[0] if isinstance(stock_token, str) else ""
 		is_backup_sender = stock_id.isdigit() and event.sender_id == int(stock_id) and event.chat_id == int(stock_id)
 	if is_backup_sender:
@@ -9702,7 +9780,7 @@ async def main() -> None:
 			userbot = TelethonUserbot.from_env(_on_userbot_message)
 			active_userbot = userbot
 
-			stock_destination = _get_stock_forward_destination()
+			stock_destination = await _get_stock_forward_destination()
 			if stock_destination:
 				userbot_stock_forward_queue = PrivateMediaForwardQueue(
 					userbot.client, destination=stock_destination,

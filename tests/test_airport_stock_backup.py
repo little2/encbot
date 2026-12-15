@@ -12,6 +12,10 @@ class Rejected(Exception):
     pass
 
 
+class Unauthorized(Exception):
+    pass
+
+
 class AirportStockBackupTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.stock = SimpleNamespace(id=202)
@@ -43,7 +47,9 @@ class AirportStockBackupTests(unittest.IsolatedAsyncioTestCase):
         self.send = AsyncMock()
         self.request_x = AsyncMock(return_value="replacement")
         self.ns = dict(asyncio=asyncio, bot=self.bot, bot_name="tower", received_media_store=self.store,
-                       _get_stock_bot_settings=lambda: self.settings,
+                       _get_stock_bot_settings=AsyncMock(side_effect=lambda: self.settings),
+                       _replace_unavailable_stock_bot=AsyncMock(), TelegramUnauthorizedError=Unauthorized,
+                       _telegram_call_with_retry=AsyncMock(),
                        SEND_BOT_CACHE=SimpleNamespace(use=use), _send_media_with_bot=self.send,
                        _extract_media_unique_id=lambda message: message.uid, _request_x_man=self.request_x,
                        BACKUP_MAN_REPLY_TIMEOUT_SECONDS=0.001, TelegramEntityTooLarge=ValueError,
@@ -54,6 +60,42 @@ class AirportStockBackupTests(unittest.IsolatedAsyncioTestCase):
                  and node.name in {"_request_stock_backup", "_upload_userbot_backup", "_on_userbot_message"}]
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec",
                      flags=__future__.annotations.compiler_flag), self.ns)
+
+    async def test_unauthorized_stock_token_is_banned(self):
+        self.send.side_effect = Unauthorized()
+        result = await self.ns["_request_stock_backup"](self.userbot, self.job, AsyncMock())
+        self.assertIsNone(result)
+        self.ns["_replace_unavailable_stock_bot"].assert_awaited_once_with("202:test")
+
+    async def test_other_stock_errors_do_not_ban_token(self):
+        self.send.side_effect = Rejected()
+        result = await self.ns["_request_stock_backup"](self.userbot, self.job, AsyncMock())
+        self.assertIsNone(result)
+        self.ns["_replace_unavailable_stock_bot"].assert_not_awaited()
+
+    async def test_replacement_stock_bot_retries_current_backup(self):
+        replacement = SimpleNamespace(id=303)
+
+        @asynccontextmanager
+        async def use(token):
+            yield self.stock if token == "202:test" else replacement
+
+        async def send(active_bot, *args, **kwargs):
+            if active_bot is self.stock:
+                raise Unauthorized()
+            self.receipts[303].set_result((303, 77))
+            return SimpleNamespace(uid="unique")
+
+        async def ban(token):
+            self.settings = dict(bot_token="303:test", bot_name="replacementbot")
+
+        self.ns["SEND_BOT_CACHE"] = SimpleNamespace(use=use)
+        self.ns["_replace_unavailable_stock_bot"].side_effect = ban
+        self.send.side_effect = send
+        result = await self.ns["_request_stock_backup"](self.userbot, self.job, AsyncMock())
+        self.assertEqual(result, (303, 77))
+        self.ns["_replace_unavailable_stock_bot"].assert_awaited_once_with("202:test")
+        self.assertEqual(self.send.await_count, 2)
 
     async def test_tower_success_does_not_request_stock_or_x_man(self):
         async def send(*args, **kwargs):

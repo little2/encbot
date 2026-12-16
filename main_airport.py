@@ -7722,15 +7722,6 @@ async def on_media(message: Message) -> None:
 
 		if file_type == "photo":
 			parse_text = _extract_takeoff_code(message)
-			if not parse_text:
-				parse_text = text
-				START = "⟦["
-				END = "]⟧"
-				pattern = re.escape(START) + r"(.*?)" + re.escape(END)
-				matches = re.findall(pattern, text, flags=re.S)
-				for item in matches:
-					parse_text = item.strip()
-					break
 			reader_user_id = int(message.from_user.id)
 			if parse_text:
 				result = await on_takeoff_fly(reader_user_id, parse_text, message=message)

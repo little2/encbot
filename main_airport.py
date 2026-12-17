@@ -144,6 +144,7 @@ from config import (
 	MESSAGE_REWARD_MINUTES,
 	MEDIA_REWARD_EXTEND_MINUTES,
 	VIDEO_UPLOAD_EXTEND_MINUTES,
+	ENTRY_REQUIREMENTS
 )
 
 
@@ -1769,7 +1770,7 @@ async def _request_stock_backup(userbot, job, report):
 			return None
 		attempted_tokens.add(token.strip())
 		try:
-			await report("📦 联系机库支援")
+			await report("📦 联系机库支援5️⃣")
 			async with SEND_BOT_CACHE.use(token.strip()) as stock_bot:
 				uid = job["file_unique_id"]
 				sticker_uid = uid if job["file_type"] == "sticker" else None
@@ -1915,7 +1916,7 @@ async def _request_backup_man(
 	active_bot = sending_bot if sending_bot is not None else bot
 	locations = await received_media_store.get_backup_locations(uid, userbot.user_id)
 	for chat_id, message_id in locations:
-		await report("🔧 检查备用班机")
+		await report("🔧 检查备用班机3️⃣")
 		try:
 			candidate = await _forward_userbot_media(userbot, active_bot, uid, chat_id, message_id)
 		except Exception as exc:
@@ -6654,7 +6655,7 @@ async def on_airport_access_request(callback: CallbackQuery) -> None:
 		(user_expire.expire_timestamp if user_expire else 0) - now_timestamp,
 	)
 
-	if remaining_seconds <= 2 * 24 * 60 * 60:
+	if remaining_seconds <= ENTRY_REQUIREMENTS * 24 * 60 * 60:
 		# text = (
 		# 	"❌ 入场审核未通过\n"
 		# 	"\n"
@@ -6673,7 +6674,7 @@ async def on_airport_access_request(callback: CallbackQuery) -> None:
 		text = (
 			"❌ 入场审核未通过\n"
 			"\n"
-			"飞行通行证剩余有效期须超过 2 天（ 不是等待 2 天 ）；达标后可立即重新申请。\n"
+			f"飞行通行证剩余有效期须超过 {ENTRY_REQUIREMENTS} 天（ 不是等待 {ENTRY_REQUIREMENTS} 天 ）；达标后可立即重新申请。\n"
 			"\n"
 			"请先将媒体视频上传给我 ( T塔台 ) 以延长有效期。\n"
 			"\n"

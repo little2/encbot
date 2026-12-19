@@ -27,6 +27,7 @@ class TaohuaStoryboardTests(unittest.IsolatedAsyncioTestCase):
             "blacklist_store": SimpleNamespace(is_blocked=AsyncMock(return_value=blocked)),
             "received_media_store": self.store,
             "_extract_media_dict": self.info,
+            "_parse_autopost_caption": Mock(return_value=None),
             "storyboard_integration": self.integration,
             "bot": object(), "_telegram_call_with_retry": AsyncMock(),
             "_send_media_to_backup_bot": AsyncMock(side_effect=StopAfterBackgroundScheduling),
@@ -36,7 +37,7 @@ class TaohuaStoryboardTests(unittest.IsolatedAsyncioTestCase):
 
     def message(self):
         return SimpleNamespace(from_user=SimpleNamespace(id=7), video=object(),
-                               document=None, reply=AsyncMock())
+                               document=None, caption=None, reply=AsyncMock())
 
     async def test_new_video_starts_background_generation_without_sending_or_waiting(self):
         handler = self.load_handler(accepted=False)
@@ -139,7 +140,7 @@ class IntroFeedbackTests(unittest.IsolatedAsyncioTestCase):
         )
         path = Path(__file__).resolve().parents[1] / 'main_taohua.py'
         nodes = [node for node in ast.parse(path.read_text()).body
-                 if isinstance(node, ast.AsyncFunctionDef) and node.name in {'on_intro_text', '_publish_intro'}]
+                 if isinstance(node, ast.AsyncFunctionDef) and node.name in {'on_intro_text', '_run_intro_publish', '_publish_intro'}]
         for node in nodes:
             node.decorator_list = []
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), self.namespace)
@@ -186,14 +187,15 @@ class IntroFeedbackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_handler_stops_progress_on_success_failure_and_cancellation(self):
         path = Path(__file__).resolve().parents[1] / 'main_taohua.py'
-        node = next(node for node in ast.parse(path.read_text()).body
-                    if isinstance(node, ast.AsyncFunctionDef) and node.name == 'on_intro_text')
-        node.decorator_list = []
+        nodes = [node for node in ast.parse(path.read_text()).body
+                 if isinstance(node, ast.AsyncFunctionDef) and node.name in {'on_intro_text', '_run_intro_publish'}]
+        for node in nodes:
+            node.decorator_list = []
         self.namespace.update(
             FSMContext=object, blacklist_store=SimpleNamespace(is_blocked=AsyncMock(return_value=False)),
             INTRO_MIN_LEN=2, INTRO_MAX_LEN=100, censor=SimpleNamespace(check_content=lambda text: 'allowed'),
         )
-        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), self.namespace)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), self.namespace)
         self.message.from_user = SimpleNamespace(id=8)
         self.message.reply_to_message = SimpleNamespace(message_id=42)
         self.message.text = '介绍内容'

@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import html
+import json
 from contextlib import asynccontextmanager
 from io import BytesIO
 import os
@@ -493,6 +494,36 @@ async def _update_intro_progress(progress: Message) -> None:
 		step += 1
 
 
+def _parse_autopost_caption(caption: str | None) -> dict | None:
+	"""解析原始 caption；普通说明返回 None，自动发布参数错误抛出 ValueError。"""
+	raw = (caption or "").strip()
+	if not raw.startswith("{"):
+		return None
+	try:
+		payload = json.loads(raw)
+	except json.JSONDecodeError as exc:
+		if not re.search(r'"action"\s*:\s*"autopost"', raw):
+			return None
+		raise ValueError("caption 不是有效的 JSON，请检查双引号和逗号。") from exc
+	if not isinstance(payload, dict) or payload.get("action") != "autopost":
+		return None
+	description = payload.get("description")
+	if not isinstance(description, str):
+		raise ValueError("description 必须是字符串。")
+	description = description.strip()
+	if not INTRO_MIN_LEN <= len(description) <= INTRO_MAX_LEN:
+		raise ValueError(f"description 需为 {INTRO_MIN_LEN}~{INTRO_MAX_LEN} 字，目前 {len(description)} 字。")
+	tags = payload.get("tag")
+	if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+		raise ValueError("tag 必须是字符串数组。")
+	normalized_tags = []
+	for tag in tags:
+		tag = tag.strip().lstrip("#").strip()
+		if tag and tag not in normalized_tags:
+			normalized_tags.append(tag)
+	return {"description": description, "tags": normalized_tags}
+
+
 def _extract_media_dict(message: Message) -> dict:
 	file_type = None
 	caption = None
@@ -752,6 +783,18 @@ async def on_media(message: Message, state: FSMContext) -> None:
 		print(f"只接受视频或文件消息", flush=True)
 		return
 
+	try:
+		autopost = _parse_autopost_caption(message.caption)
+	except ValueError as exc:
+		await message.reply(f"❌ 自动发布失败：{exc}")
+		return
+	if autopost is not None:
+		# 标签也会公开展示，自动入口一并审核。
+		text_to_check = "\n".join([autopost["description"], *autopost["tags"]])
+		if censor.check_content(text_to_check) == "ban":
+			await _ban_violating_intro(message, text_to_check)
+			return
+
 	media_info = _extract_media_dict(message)
 	file_unique_id = str(media_info.get("file_unique_id", "") or "").strip()
 	if not file_unique_id:
@@ -781,24 +824,28 @@ async def on_media(message: Message, state: FSMContext) -> None:
 
 		
 
+	data = {
+		"media_message_id": message.message_id,
+		"file_type": file_type,
+		"file_id": file_id,
+		"file_unique_id": file_unique_id,
+		"duration": int(media_info.get("duration", 0) or 0),
+		"uploader_id": int(message.from_user.id),
+		"thumb_file_id": thumb_file_id,
+		"thumb_file_unique_id": str(
+			media_info.get("thumb_file_unique_id", "") or ""
+		),
+		"source_chat_id": int(message.chat.id),
+		"source_message_id": int(message.message_id),
+	}
+	if autopost is not None:
+		data["tags"] = autopost["tags"]
+		await _run_intro_publish(message, None, autopost["description"], data)
+		return
+
 	had_pending = await state.get_state() == IntroStates.waiting_intro.state
 	await state.set_state(IntroStates.waiting_intro)
-	await state.set_data(
-		{
-			"media_message_id": message.message_id,
-			"file_type": file_type,
-			"file_id": file_id,
-			"file_unique_id": file_unique_id,
-			"duration": int(media_info.get("duration", 0) or 0),
-			"uploader_id": int(message.from_user.id),
-			"thumb_file_id": thumb_file_id,
-			"thumb_file_unique_id": str(
-				media_info.get("thumb_file_unique_id", "") or ""
-			),
-			"source_chat_id": int(message.chat.id),
-			"source_message_id": int(message.message_id),
-		}
-	)
+	await state.set_data(data)
 
 
 	lines = []
@@ -1016,10 +1063,10 @@ async def _ban_violating_intro(message: Message, text: str):
 
 async def _handle_intro_publish_failure(
 	message: Message,
-	state: FSMContext,
+	state: FSMContext | None,
 	batch_id: str,
 	exc: Exception,
-) -> None:
+) -> str:
 	if isinstance(exc, TelegramNetworkError):
 		# 网络超时不能证明 Telegram 没有发布成功。保留 pending 占用，
 		# 防止用户重试后产生重复公开帖子。
@@ -1028,7 +1075,8 @@ async def _handle_intro_publish_failure(
 			f"batch_id={batch_id}: {exc}",
 			flush=True,
 		)
-		await state.clear()
+		if state is not None:
+			await state.clear()
 		try:
 			await message.reply(
 				"⚠️ 发布结果尚未确认，请勿重复投稿；管理员确认后会继续处理。"
@@ -1038,7 +1086,7 @@ async def _handle_intro_publish_failure(
 				f"[ENCODED_FORWARD] notify uncertain publish failed: {reply_exc}",
 				flush=True,
 			)
-		return
+		return "⚠️ 发布结果尚未确认，请勿重复投稿；管理员确认后会继续处理。"
 
 	print(f"[ENCODED_FORWARD] publish intro post failed: {exc}", flush=True)
 	try:
@@ -1048,7 +1096,8 @@ async def _handle_intro_publish_failure(
 			f"[RECEIVED_MEDIA] 桃花投稿 pending 释放失败: {release_exc}",
 			flush=True,
 		)
-	await state.clear()
+	if state is not None:
+		await state.clear()
 	try:
 		await _telegram_call_with_retry(
 			"notify intro publish failure",
@@ -1060,6 +1109,7 @@ async def _handle_intro_publish_failure(
 			f"[ENCODED_FORWARD] notify publish failure failed: {reply_exc}",
 			flush=True,
 		)
+	return "❌ 发布失败，请稍后再试一次。"
 
 
 async def _upload_intro_thumbnail(
@@ -1258,6 +1308,13 @@ async def on_intro_text(message: Message, state: FSMContext) -> None:
 	else:
 		print(f"[ENCODED_FORWARD] message passed: {text}, check_result={check_result}")
 
+	await _run_intro_publish(message, state, text, data)
+
+
+async def _run_intro_publish(
+	message: Message, state: FSMContext | None, text: str, data: dict,
+) -> None:
+	"""手动和自动投稿共用等待提示；自动投稿不接触用户的手动 FSM。"""
 	progress = await _acknowledge_intro(message, data)
 	progress_task = (
 		asyncio.create_task(_update_intro_progress(progress), name="intro-progress")
@@ -1278,9 +1335,14 @@ async def on_intro_text(message: Message, state: FSMContext) -> None:
 				await progress.edit_text(final_text)
 			except Exception as exc:
 				print(f"[ENCODED_FORWARD] finish intro progress failed: {exc}", flush=True)
+		else:
+			try:
+				await message.reply(final_text)
+			except Exception as exc:
+				print(f"[ENCODED_FORWARD] notify intro result failed: {exc}", flush=True)
 
 
-async def _publish_intro(message: Message, state: FSMContext, text: str, data: dict) -> str:
+async def _publish_intro(message: Message, state: FSMContext | None, text: str, data: dict) -> str:
 	"""处理投稿，返回等待提示的最终状态。"""
 
 	selected_tags = data.get("tags", [])
@@ -1356,7 +1418,8 @@ async def _publish_intro(message: Message, state: FSMContext, text: str, data: d
 		await message.reply("❌ 无法记录本次投稿，请稍后重试。")
 		return "❌ 无法记录本次投稿，请稍后重试。"
 	if batch_id is None:
-		await state.clear()
+		if state is not None:
+			await state.clear()
 		await message.reply("此媒体已经收过或正在处理中，请勿重复上传。")
 		return "此媒体已经收过或正在处理中，请勿重复上传。"
 	
@@ -1380,8 +1443,7 @@ async def _publish_intro(message: Message, state: FSMContext, text: str, data: d
 			chat_id=CHAT_PUBLIC_GROUP_ID,
 		)
 	except Exception as exc:
-		await _handle_intro_publish_failure(message, state, batch_id, exc)
-		return "❌ 发布失败，请稍后再试一次。"
+		return await _handle_intro_publish_failure(message, state, batch_id, exc)
 
 	recorded = await _record_taohua_upload(
 		batch_id=batch_id,
@@ -1392,7 +1454,8 @@ async def _publish_intro(message: Message, state: FSMContext, text: str, data: d
 		tags=tags_string,
 	)
 	if not recorded:
-		await state.clear()
+		if state is not None:
+			await state.clear()
 		try:
 			await message.reply(
 				"⚠️ 内容已发布，但数据库记录失败。请勿重复投稿，并联系管理员处理。"
@@ -1460,7 +1523,8 @@ async def _publish_intro(message: Message, state: FSMContext, text: str, data: d
 	# 	print(f"[ENCODED_FORWARD] send to PEACH_CHANNEL failed: {exc}", flush=True)
 
 
-	await state.clear()
+	if state is not None:
+		await state.clear()
 	
 	# 介绍成功,增加用户期限(user_expire)六小时,并回复用户增加后的时间
 	from_user_id = int(message.from_user.id)

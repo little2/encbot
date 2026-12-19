@@ -6,6 +6,7 @@ tables share one SQLite/PostgreSQL contract and one database lifecycle.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import secrets
 import time
 from typing import Protocol, runtime_checkable
@@ -45,6 +46,9 @@ class BatchViewStore(Protocol):
 
 @runtime_checkable
 class ReceivedMediaStore(Protocol):
+    async def save_submission(self, batch_id: str, state: dict) -> None: ...
+    async def get_submission(self, batch_id: str) -> dict | None: ...
+    async def count_accepted_batch(self, batch_id: str) -> int: ...
     async def update_storage_location(self, media_type: str, media_id: int,
                                       chat_id: int, message_id: int) -> int: ...
     async def update_storage_location_by_file_id(
@@ -490,6 +494,27 @@ class _ReceivedMediaStore:
             ))
         return rows
 
+    async def count_accepted_batch(self, batch_id):
+        async with self.database.transaction() as conn:
+            row = await conn.fetchrow(
+                "SELECT COUNT(*) AS count FROM received_media WHERE batch_id=$1 AND status='accepted'", batch_id)
+            return int(row["count"])
+
+    async def save_submission(self, batch_id, state):
+        payload = {key: value for key, value in state.items()
+                   if key not in {"send_task", "parsed"}}
+        async with self.database.transaction(write=True) as conn:
+            await conn.execute("""
+                INSERT INTO media_submission (batch_id, payload) VALUES ($1, $2)
+                ON CONFLICT(batch_id) DO UPDATE SET payload=excluded.payload
+            """, batch_id, json.dumps(payload, ensure_ascii=False))
+
+    async def get_submission(self, batch_id):
+        async with self.database.transaction() as conn:
+            row = await conn.fetchrow(
+                "SELECT payload FROM media_submission WHERE batch_id=$1", batch_id)
+            return json.loads(row["payload"]) if row else None
+
     async def claim_batch(self, items, user_id, batch_id, *, backup_route=None):
         batch_id = str(batch_id or "").strip()
         if not batch_id:
@@ -534,8 +559,10 @@ class _ReceivedMediaStore:
                         media_type=COALESCE(excluded.media_type, received_media.media_type),
                         media_id=COALESCE(excluded.media_id, received_media.media_id),
                         bot_id=COALESCE(excluded.bot_id, received_media.bot_id)
-                    WHERE received_media.status='accepted'
-                      AND received_media.accepted_at < ${len(params) + 1}
+                    WHERE (received_media.status='accepted'
+                      AND received_media.accepted_at < ${len(params) + 1})
+                       OR (received_media.status='pending'
+                           AND received_media.batch_id=excluded.batch_id)
                     RETURNING file_unique_id
                 """, *params, int(time.time()) - 30 * 24 * 60 * 60)
                 inserted_ids = {str(row["file_unique_id"]) for row in inserted}
@@ -1055,6 +1082,11 @@ async def _initialize_airport_schema_on_connection(conn, backend):
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_managed_bots_status ON managed_bots (bot_status)")
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_managed_bots_category ON managed_bots (bot_category)")
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_managed_bots_username ON managed_bots (bot_username)")
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS media_submission (
+            batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL
+        )
+    """)
     await conn.execute("""
             CREATE TABLE IF NOT EXISTS batch (
                 batch_id TEXT PRIMARY KEY, channel_chat_id BIGINT NOT NULL,

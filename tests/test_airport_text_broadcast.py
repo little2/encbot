@@ -29,7 +29,7 @@ class TextBroadcastTests(unittest.IsolatedAsyncioTestCase):
         }
         self.send = AsyncMock(side_effect=self.send_message)
 
-        async def telegram_call(label, operation):
+        async def telegram_call(label, operation, **kwargs):
             return await operation()
 
         self.ns = {
@@ -54,6 +54,37 @@ class TextBroadcastTests(unittest.IsolatedAsyncioTestCase):
         }
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec",
                      flags=__future__.annotations.compiler_flag), self.ns)
+
+    async def test_retry_skips_successful_destination_checkpoints(self):
+        self.channels = {'b': {'title': 36, 'chat_id': -200}, 'a': {'title': 26, 'chat_id': -100}}
+        self.ns['SharedConfig'] = SimpleNamespace(get=lambda key: {'id': 26, 'terminal_channels': self.channels}.get(key))
+        self.ns.update(SimpleNamespace=SimpleNamespace,
+                       received_media_store=SimpleNamespace(save_submission=AsyncMock()))
+        async def reject_current(**kwargs):
+            if kwargs['chat_id'] == -100:
+                raise TelegramRetryAfter(SendMessage(chat_id=-100, text='test'), 'retry', retry_after=1)
+            return await self.send_message(**kwargs)
+        self.send.side_effect = reject_current
+        state = {}
+        forward = self.ns['_forward_encoded_if_whitelisted']
+        result = await forward(456, 'batch', 'encoded', [], submission_state=state)
+        self.assertFalse(result['ok'])
+        self.send.side_effect = self.send_message
+        result = await forward(456, 'batch', 'encoded', [], submission_state=state)
+        self.assertTrue(result['ok'])
+        self.assertEqual([call.kwargs['chat_id'] for call in self.send.await_args_list], [-200, -100, -100])
+
+    async def test_uncertain_destination_is_not_retried_or_sent_as_fallback(self):
+        self.ns.update(SimpleNamespace=SimpleNamespace,
+                       received_media_store=SimpleNamespace(save_submission=AsyncMock()))
+        self.send.side_effect = RuntimeError('connection lost after send')
+        state = {}
+        forward = self.ns['_forward_encoded_if_whitelisted']
+        result = await forward(456, 'batch', 'encoded', [], submission_state=state)
+        self.assertEqual(result['reason'], 'publication_uncertain')
+        count = self.send.await_count
+        await forward(456, 'batch', 'encoded', [], submission_state=state)
+        self.assertEqual(self.send.await_count, count)
 
     async def send_message(self, **kwargs):
         return SimpleNamespace(chat=SimpleNamespace(id=kwargs["chat_id"]), message_id=123)

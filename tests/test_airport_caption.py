@@ -21,7 +21,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
             "parse_bj_tag_for_file", "_extract_caption", "_normalize_tag_list",
             "_ordered_tags", "_update_upload_panel", "on_media", "_finish_upload",
             "_prepare_queued_media_thumbnail", "_wait_for_pending_thumbnails",
-            "_process_queued_media",
+            "_process_queued_media", "_build_batch_state", "_on_manual_media",
             "_prepare_document_storyboard_preview",
             "_is_usable_media_thumbnail",
         }
@@ -36,6 +36,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
 
         self.ns = {
             "Message": object, "Any": object, "asyncio": asyncio,
+            "_collect_autopost_media": AsyncMock(return_value=False),
             "BytesIO": io.BytesIO, "is_mostly_uniform_image": is_mostly_uniform_image,
             "logging": logging, "__name__": "airport-caption-test",
             "MediaForwardTask": MediaForwardTask,
@@ -49,7 +50,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
             ),
             "UPLOAD_SESSIONS": {}, "USER_MEDIA_PENDING": {}, "ENCODER_UI_STATE": {},
             "PENDING_THUMBNAIL_TASKS": {},
-            "USER_MEDIA_LOCKS": {}, "DEFAULT_TAG_CHOICES": [],
+            "USER_MEDIA_LOCKS": {}, "DEFAULT_TAG_CHOICES": [], "ADMIN_USER_IDS": {456},
             "MAX_USER_PENDING": 10, "MAX_BATCH_MEDIA": 10, "MEDIA_QUEUE": asyncio.Queue(),
             "bot": SimpleNamespace(id=99, edit_message_text=AsyncMock()),
             "_upload_keyboard": lambda *, processing=False: {"processing": processing},
@@ -64,7 +65,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
             "_preview_cache_set": Mock(), "PREVIEW_STYLE_ORIGINAL": "original",
             "_enqueue_media_forward": Mock(),
             "_notify_media_limit": AsyncMock(),
-            "_build_token_and_encoded": lambda state: ("token", "encoded", {}),
+            "_build_token_and_encoded": lambda state: ("token", "encoded", {"batch_content": state["batch_content"], "tag": ",".join(state["selected_tags"])}),
             "_build_display": AsyncMock(return_value="preview"),
             "_build_controls_keyboard": AsyncMock(return_value=None),
         }
@@ -104,6 +105,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
         state = await self.finish(message)
         self.assertEqual(state["batch_content"], "自动提取的内容介绍")
         self.assertFalse(state["editing_content"])
+        self.assertEqual(self.ns["_build_display"].await_args.args[0]["batch_content"], "自动提取的内容介绍")
 
     async def test_received_video_enters_queue_without_document_fallback(self):
         message = self.message(None)

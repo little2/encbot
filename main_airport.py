@@ -34,6 +34,7 @@ from io import BytesIO
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from types import SimpleNamespace
 
 from utils.bot_cache import BotCache
 
@@ -431,6 +432,9 @@ ENCODER_CONTENT_INPUT_STATE: dict[
 	tuple[int, int], tuple[int, int]
 ] = {}
 UPLOAD_SESSIONS: dict[tuple[int, int], dict[str, Any]] = {}
+AUTOPOST_ALBUMS: dict[tuple[int, int, str], dict[str, Any]] = {}
+SUBMISSION_LOCKS: dict[str, asyncio.Lock] = {}
+SUBMISSION_TASKS: dict[str, asyncio.Task] = {}
 USER_MEDIA_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
 USER_MEDIA_PENDING: dict[tuple[int, int], int] = {}
 PENDING_THUMBNAIL_TASKS: dict[int, asyncio.Task[None]] = {}
@@ -613,6 +617,7 @@ async def _telegram_call_with_retry(
 	operation,
 	max_attempts: int = 4,
 	on_retry=None,
+	retry_network: bool = True,
 ):
 	async with ENCODED_FORWARD_SEND_LOCK:
 		for attempt in range(max_attempts):
@@ -635,7 +640,7 @@ async def _telegram_call_with_retry(
 						print(f"[TELEGRAM_RETRY_STATUS] {label}: {callback_exc}", flush=True)
 				await asyncio.sleep(delay)
 			except TelegramNetworkError as exc:
-				if attempt + 1 >= max_attempts:
+				if not retry_network or attempt + 1 >= max_attempts:
 					raise
 
 				delay = min(2 ** (attempt + 1), 10)
@@ -2937,9 +2942,10 @@ async def _prepare_batch_preview_payloads(
 
 async def _send_encoded_preview_message(
 	batch_settings: dict[str, Any],
+	*, publish_call=None,
 ) -> Message:
 
-	# print(f"batch_settings=>{batch_settings}")
+	send_call = publish_call or _telegram_call_with_retry
 
 	preview_payloads = list(batch_settings.get("preview_payloads", []))
 	if not preview_payloads:
@@ -2970,7 +2976,7 @@ async def _send_encoded_preview_message(
 
 	if len(media) == 1:
 		content, filename = preview_payloads[0]
-		photo_message = await _telegram_call_with_retry(
+		photo_message = await send_call(
 			"send preview photo",
 			lambda: bot.send_photo(
 				chat_id=chat_id,
@@ -2985,7 +2991,7 @@ async def _send_encoded_preview_message(
 		await batch_view_store.record(batch_id, user_id)
 		if caption is not None:
 			return photo_message
-		return await _telegram_call_with_retry(
+		return await send_call(
 			"send encoded text",
 			lambda: bot.send_message(
 				chat_id=chat_id,
@@ -2996,7 +3002,7 @@ async def _send_encoded_preview_message(
 			),
 		)
 
-	album = await _telegram_call_with_retry(
+	album = await send_call(
 		"send preview album",
 		lambda: bot.send_media_group(
 			chat_id=chat_id,
@@ -3005,7 +3011,7 @@ async def _send_encoded_preview_message(
 		),
 	)
 	await batch_view_store.record(batch_id, user_id)
-	return await _telegram_call_with_retry(
+	return await send_call(
 		"send encoded text",
 		lambda: bot.send_message(
 			chat_id=chat_id,
@@ -3081,6 +3087,7 @@ async def _forward_encoded_if_whitelisted(
 	items: list[dict[str, Any]],
 	batch_content: str = "",
 	selected_tags: list[str] | None = None,
+	*, submission_state: dict[str, Any] | None = None,
 ) -> dict:
 	global DEFAULT_COVER_FILE_ID
 	if TERMINAL_CHANNEL_ID == 0:
@@ -3097,6 +3104,43 @@ async def _forward_encoded_if_whitelisted(
 			"batch_settings": dict(batch_settings),
 		}
 
+
+
+	async def publish_step(step: str, operation):
+		if submission_state is None:
+			return await operation()
+		steps = submission_state.setdefault("publish_steps", {})
+		step = f"{submission_state.get('revision', 1)}:{step}"
+		previous = steps.get(step, {})
+		if previous.get("message_id"):
+			return SimpleNamespace(
+				message_id=previous["message_id"], chat=SimpleNamespace(id=previous["chat_id"]),
+				photo=[SimpleNamespace(file_id=value) for value in previous.get("photos", [])],
+			)
+		if previous.get("started"):
+			raise RuntimeError("频道发送结果尚未确认，需要管理员核查")
+		steps[step] = {"started": True}
+		await received_media_store.save_submission(batch_id, submission_state)
+		try:
+			sent = await operation()
+		except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter):
+			steps.pop(step, None)  # Telegram explicitly rejected the request.
+			await received_media_store.save_submission(batch_id, submission_state)
+			raise
+		steps[step] = {
+			"message_id": sent.message_id, "chat_id": sent.chat.id,
+			"photos": [photo.file_id for photo in (getattr(sent, "photo", None) or [])],
+		}
+		await received_media_store.save_submission(batch_id, submission_state)
+		return sent
+
+	publication_chat_id = TERMINAL_CHANNEL_ID
+
+	async def publish_call(label, operation):
+		if submission_state is None:
+			return await _telegram_call_with_retry(label, operation)
+		return await publish_step(f"{label}:{publication_chat_id}",
+			lambda: _telegram_call_with_retry(label, operation, retry_network=False))
 
 
 	preview_show = True
@@ -3256,7 +3300,6 @@ async def _forward_encoded_if_whitelisted(
 
 
 			# preview_batch_settings2["chat_id"] = TERMINAL_CHANNEL_ID
-			# published_message = await _send_encoded_preview_message(preview_batch_settings2)
 
 			# TODO
 			for channel_config in terminal_channels_dict.values():
@@ -3264,12 +3307,13 @@ async def _forward_encoded_if_whitelisted(
 					continue
 
 				preview_batch_settings2["chat_id"] = channel_config.get("chat_id")
+				publication_chat_id = preview_batch_settings2["chat_id"]
 				# print(f"Sending preview to secondary channel: {preview_batch_settings2}", flush=True)
 				try:
 					if channel_config.get("title") == terminal_id:
-						published_message = await _send_encoded_preview_message(preview_batch_settings2)
+						published_message = await _send_encoded_preview_message(preview_batch_settings2, publish_call=publish_call)
 					else:
-						await _send_encoded_preview_message(preview_batch_settings2)
+						await _send_encoded_preview_message(preview_batch_settings2, publish_call=publish_call)
 				except TelegramRetryAfter:
 					raise
 				except Exception as exc:
@@ -3292,8 +3336,9 @@ async def _forward_encoded_if_whitelisted(
 				if not isinstance(channel_config, dict):
 					continue
 				chat_id = channel_config.get("chat_id")
+				publication_chat_id = chat_id
 				try:
-					sent_message = await _telegram_call_with_retry(
+					sent_message = await publish_call(
 						"send text fallback",
 						lambda chat_id=chat_id: bot.send_message(
 							chat_id=chat_id,
@@ -3326,11 +3371,12 @@ async def _forward_encoded_if_whitelisted(
 				if not isinstance(channel_config, dict):
 					continue
 				chat_id = channel_config.get("chat_id")
+				publication_chat_id = chat_id
 				try:
 					photo = DEFAULT_COVER_FILE_ID
 					if photo is None:
 						photo = BufferedInputFile(_get_seline_image_bytes(), filename="seline.jpeg")
-					sent_message = await _telegram_call_with_retry(
+					sent_message = await publish_call(
 						"send default cover",
 						lambda chat_id=chat_id, photo=photo: bot.send_photo(
 							chat_id=chat_id,
@@ -3344,7 +3390,7 @@ async def _forward_encoded_if_whitelisted(
 					if sent_message.photo:
 						DEFAULT_COVER_FILE_ID = sent_message.photo[-1].file_id
 					if caption is None:
-						sent_message = await _telegram_call_with_retry(
+						sent_message = await publish_call(
 							"send encoded text",
 							lambda chat_id=chat_id: bot.send_message(
 								chat_id=chat_id,
@@ -3384,10 +3430,16 @@ async def _forward_encoded_if_whitelisted(
 		raise
 	except Exception as exc:
 		print(f"[ENCODED_FORWARD] send failed: {exc}", flush=True)
+		steps = submission_state.get("publish_steps", {}) if submission_state is not None else {}
+		if steps:
+			uncertain = any(step.get("started") for step in steps.values())
+			return {"ok": False, "reason": "publication_uncertain" if uncertain else "publication_failed"}
+		publication_chat_id = TERMINAL_CHANNEL_ID
+
 
 
 		try:
-			fallback_message = await _telegram_call_with_retry(
+			fallback_message = await publish_call(
 				"send encoded fallback text",
 				lambda: bot.send_message(
 					chat_id=TERMINAL_CHANNEL_ID,
@@ -3532,7 +3584,7 @@ async def _notify_duty_free_new_batch(
 
 
 async def _send_encoded_snapshot(
-	state_key: tuple[int, int],
+	state_key: tuple[int, int] | None,
 	revision: int,
 	owner_user_id: int,
 	batch_id: str,
@@ -3541,65 +3593,80 @@ async def _send_encoded_snapshot(
 	batch_content: str,
 	selected_tags: list[str] | None,
 	is_first_send: bool,
+	submission_state: dict[str, Any] | None = None,
 ) -> None:
 	global _last_chat_restricted_admin_notice_at
 
+	state = submission_state if submission_state is not None else ENCODER_UI_STATE.get(state_key, {})
 	success = False
-	accepted_count = 0
-	forward_status: dict[str, Any] = {}
+	accepted_count = int(state.get("accepted_count", 0))
+	forward_status = state.get("forward_result", {}) if state.get("published_revision") == revision else {}
 	try:
-		forward_status = await _forward_encoded_if_whitelisted(
-			owner_user_id,
-			batch_id,
-			encoded,
-			items,
-			batch_content,
-			selected_tags=selected_tags,
-		)
+		if not forward_status.get("ok"):
+			state["publication_started"] = True
+			await received_media_store.save_submission(batch_id, state)
+			forward_status = await _forward_encoded_if_whitelisted(
+				owner_user_id, batch_id, encoded, items, batch_content,
+				selected_tags=selected_tags, submission_state=state,
+			)
+			if forward_status.get("ok"):
+				state["forward_result"] = forward_status
+				state["published_revision"] = revision
+			state["publication_started"] = forward_status.get("reason") == "publication_uncertain"
+			await received_media_store.save_submission(batch_id, state)
 		success = bool(forward_status.get("ok", False))
 	except Exception as exc:
+		if isinstance(exc, (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter)):
+			state["publication_started"] = False
+		state["last_error"] = str(exc)
 		print(f"[ENCODED_FORWARD] background send failed: {exc}", flush=True)
-		success = False
 	if success:
-		batch_saved = False
+		batch_saved = bool(state.get("registered"))
 		try:
-			await _record_batch_channel_location(
-				batch_id=batch_id,
-				channel_chat_id=int(forward_status["channel_chat_id"]),
-				channel_message_id=int(forward_status["channel_message_id"]),
-				batch_content=batch_content,
-				tag=",".join(_ordered_tags(_normalize_tag_list(selected_tags or []))),
-				uploader_user_id=owner_user_id,
-				batch_settings=dict(forward_status.get("batch_settings", {})),
-			)
-			batch_saved = True
+			if not batch_saved:
+				await _record_batch_channel_location(
+					batch_id=batch_id,
+					channel_chat_id=int(forward_status["channel_chat_id"]),
+					channel_message_id=int(forward_status["channel_message_id"]),
+					batch_content=batch_content,
+					tag=",".join(_ordered_tags(_normalize_tag_list(selected_tags or []))),
+					uploader_user_id=owner_user_id,
+					batch_settings=dict(forward_status.get("batch_settings", {})),
+				)
+				state["registered"] = batch_saved = True
+				await received_media_store.save_submission(batch_id, state)
+			if not state.get("accepted"):
+				accepted_count = await received_media_store.accept_batch(
+					[str(item.get("file_unique_id", "")) for item in items], batch_id)
+				# accept_batch is idempotent; a previous commit may precede a failed checkpoint.
+				if accepted_count == 0:
+					accepted_count = await received_media_store.count_accepted_batch(batch_id)
+				state["accepted_count"] = accepted_count
+				state["accepted"] = accepted_count > 0
+				await received_media_store.save_submission(batch_id, state)
 		except Exception as exc:
-			print(f"[BATCH] channel location save failed: {exc}", flush=True)
-		try:
-			accepted_count = await received_media_store.accept_batch(
-				[
-					str(item.get("file_unique_id", ""))
-					for item in items
-				],
-				batch_id,
-			)
-		except Exception as exc:
-			print(f"[RECEIVED_MEDIA] accept failed: {exc}", flush=True)
+			state["last_error"] = f"发布登记失败：{exc}"
+			success = False
+			print(f"[BATCH] registration failed: {exc}", flush=True)
 		if accepted_count <= 0:
+			success = False
+			state["last_error"] = state.get("last_error") or "媒体正式收录未完成"
 			print(
 				f"[RECEIVED_MEDIA] no media accepted (batch_id={batch_id})",
 				flush=True,
 			)
-		if batch_saved and accepted_count > 0 and is_first_send:
+		if batch_saved and accepted_count > 0 and is_first_send and not state.get("duty_free_notified"):
 			await _notify_duty_free_new_batch(
 				batch_id=batch_id,
 				batch_content=batch_content,
 				selected_tags=list(selected_tags or []),
 				uploader_user_id=owner_user_id,
 			)
+			state["duty_free_notified"] = True
 	else:
 		try:
-			await received_media_store.release_pending_batch(batch_id)
+			if not state.get("publication_started"):
+				await received_media_store.release_pending_batch(batch_id)
 		except Exception as exc:
 			print(f"[RECEIVED_MEDIA] pending release failed: {exc}", flush=True)
 
@@ -3632,38 +3699,25 @@ async def _send_encoded_snapshot(
 					)
 
 			try:
-				await bot.send_message(
-					chat_id=owner_user_id,
-					text="⚠️ 目前群组已经失效，需要等待重建，请稍后再试。",
-				)
+				if not state.get("autopost"):
+					await bot.send_message(
+						chat_id=owner_user_id,
+						text="⚠️ 目前群组已经失效，需要等待重建，请稍后再试。",
+					)
 			except Exception as exc:
 				print(
 					f"[ENCODED_FORWARD] user notification failed: {exc}",
 					flush=True,
 				)
-	state = ENCODER_UI_STATE.get(state_key)
-	if not state:
-		return
-
 	current_revision = int(state.get("revision", 1))
 	if success:
 		# 先记录成功版本，奖励或通知异常时也不会让按钮卡在“送出中”。
 		state["sent_revision"] = revision
-		if is_first_send:
+		if accepted_count > 0 and not state.get("reward_done") and (is_first_send or state.get("autopost")):
 			try:
 				now_timestamp = int(app_now().timestamp())
-				previous_user_expire = await user_expire_cache.get(owner_user_id)
-				previous_expire_timestamp = (
-					previous_user_expire.expire_timestamp
-					if previous_user_expire
-					else 0
-				)
-				base_timestamp = max(now_timestamp, previous_expire_timestamp)
 				requested_minutes = 0
 				content_bonus_applied = False
-
-				# if accepted_count <= 0:
-				# 	return  # 实际代码中应继续更新 UI，而非直接退出函数
 
 				if accepted_count > 0:
 					for item in items:
@@ -3681,12 +3735,10 @@ async def _send_encoded_snapshot(
 				user_expire = await user_expire_cache.extend_minutes(
 					owner_user_id,
 					requested_minutes,
+					reward_key=f"upload:{bot.id}:{batch_id}",
 				)
 
-				actual_added_minutes = max(
-					0,
-					(user_expire.expire_timestamp - base_timestamp) // 60,
-				)
+				actual_added_minutes = await user_expire_cache.get_reward_minutes(f"upload:{bot.id}:{batch_id}")
 				remaining_minutes = max(
 					0,
 					(user_expire.expire_timestamp - now_timestamp) // 60,
@@ -3707,6 +3759,10 @@ async def _send_encoded_snapshot(
 					f"🎈 请注意，通行证有效时间上限为 {FormatUtils.minutes_to_day_hour(MAX_HP_CAPACITY_MINUTES)[0]}，超过上限的部分将不会延长。"
 				)
 
+				state["reward_done"] = True
+				state["reward_result"] = f"已奖励 {actual_added_text}"
+				await received_media_store.save_submission(batch_id, state)
+
 				remembered_invite = PENDING_AIRPORT_JOIN_INVITES.get(owner_user_id)
 				invite_keyboard = None
 				if remembered_invite and remembered_invite[0]:
@@ -3719,11 +3775,10 @@ async def _send_encoded_snapshot(
 						]],
 					)
 
-				await bot.send_message(
-					chat_id=owner_user_id,
-					text=notify_text,
-					reply_markup=invite_keyboard,
-				)
+				if not state.get("autopost"):
+					await bot.send_message(
+						chat_id=owner_user_id, text=notify_text, reply_markup=invite_keyboard,
+					)
 
 				print(
 					f"[ENCODED_FORWARD] granted {actual_added_minutes}/{requested_minutes} "
@@ -3731,13 +3786,34 @@ async def _send_encoded_snapshot(
 					flush=True,
 				)
 			except Exception as exc:
+				state["last_error"] = f"奖励补发失败：{exc}"
 				print(f"[ENCODED_FORWARD] membership reward failed: {exc}", flush=True)
 
 	state["send_confirm_pending"] = False
-	state["send_status"] = "idle" if success or current_revision != revision else "failed"
+	complete = success and bool(state.get("reward_done"))
+	state["send_status"] = "idle" if complete or current_revision != revision else "failed"
+	try:
+		await received_media_store.save_submission(batch_id, state)
+		if state.get("autopost"):
+			if success:
+				reward = state.get("reward_result", "奖励暂未发放，请重试补发")
+				text = f"✅ 已发布 {len(items)} 个媒体。\n批次编号：{batch_id}\n奖励结果：{reward}"
+			else:
+				reason_code = forward_status.get("reason")
+				reason = state.get("last_error") or {
+					"publication_uncertain": "发送结果尚未确认，请联系管理员核查频道",
+					"chat_restricted": "频道当前禁止发送媒体",
+					"rate_limited": "频道限流，请稍后重试",
+				}.get(reason_code, forward_status.get("error_msg") or "频道发布失败")
+				text = f"❌ 自动发布未完成：{reason}\n批次编号：{batch_id}"
+			if not complete and not state.get("publication_started"):
+				text += f"\n重试：/autopost_retry {batch_id}"
+			await bot.send_message(chat_id=owner_user_id, text=text, parse_mode=None)
+	except Exception as exc:
+		print(f"[ENCODED_FORWARD] result notification/checkpoint failed: {exc}", flush=True)
 
 	current_encoded = str(state.get("encoded", ""))
-	if not current_encoded:
+	if state_key is None or not current_encoded:
 		return
 	try:
 		await bot.edit_message_reply_markup(
@@ -3751,98 +3827,106 @@ async def _send_encoded_snapshot(
 	
 
 
+async def _submit_encoded(state_key: tuple[int, int] | None, state: dict[str, Any]) -> asyncio.Task:
+	batch_id = state.setdefault("batch_id", secrets.token_urlsafe(12))
+	lock = SUBMISSION_LOCKS.setdefault(batch_id, asyncio.Lock())
+	async with lock:
+		if (active := SUBMISSION_TASKS.get(batch_id)) is not None and not active.done():
+			raise ValueError("正在送出，请勿重复提交")
+		owner_user_id = int(state.get("owner_user_id", 0))
+		is_first_send = int(state.get("sent_revision", 0)) == 0
+
+		revision = int(state.get("revision", 1))
+		if str(state.get("send_status", "idle")) == "sending":
+			raise ValueError("正在送出，请勿重复提交")
+		if int(state.get("sent_revision", 0)) == revision and state.get("send_status") == "idle":
+			raise ValueError("当前版本已经送出")
+
+		encoded_snapshot = str(state.get("encoded", ""))
+		if not encoded_snapshot:
+			raise ValueError("当前密文无效，请重新上传")
+		await _wait_for_pending_thumbnails(list(state.get("items", [])))
+		items_snapshot = [dict(item) for item in state.get("items", [])]
+		batch_content_snapshot = str(state.get("batch_content", "") or "").strip()
+		if not items_snapshot:
+			raise ValueError("当前媒体列表为空")
+		backup_enabled = os.getenv("USERBOT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+		destination_id = getattr(active_userbot, "user_id", None)
+		if backup_enabled and not destination_id and not state.get("forward_result", {}).get("ok"):
+			state["send_confirm_pending"] = True
+			raise ValueError("停机坪尚未就绪，请稍后重试")
+		batch_id = str(state.get("batch_id", "") or "").strip()
+		if not batch_id:
+			batch_id = secrets.token_urlsafe(12)
+			state["batch_id"] = batch_id
+
+		if not (state.get("published_revision") == revision and state.get("forward_result", {}).get("ok")):
+			conflicts = await received_media_store.claim_batch(
+				items_snapshot, owner_user_id, batch_id,
+				backup_route=(bot.id, destination_id) if backup_enabled else None,
+			)
+			while conflicts and state.get("autopost"):
+				items_snapshot = [item for item in items_snapshot if item["file_unique_id"] not in conflicts]
+				if not items_snapshot:
+					raise ValueError("本批媒体全部重复或正在发布，未发布，也未发放奖励")
+				state["items"] = items_snapshot
+				state["file_id"], state["file_type"] = items_snapshot[0]["file_id"], items_snapshot[0]["file_type"]
+				token, encoded_snapshot, _ = _build_token_and_encoded(state)
+				state.update(token=token, encoded=encoded_snapshot)
+				conflicts = await received_media_store.claim_batch(
+					items_snapshot, owner_user_id, batch_id,
+					backup_route=(bot.id, destination_id) if backup_enabled else None,
+				)
+			if conflicts:
+				raise ValueError("本批次包含已经送出或正在送出的媒体")
+
+		state["send_status"] = "sending"
+		task = asyncio.create_task(
+			_send_encoded_snapshot(
+				state_key=state_key,
+				revision=revision,
+				owner_user_id=owner_user_id,
+				batch_id=batch_id,
+				encoded=encoded_snapshot,
+				items=items_snapshot,
+				batch_content=batch_content_snapshot,
+				selected_tags=list(state.get("selected_tags", [])),
+				is_first_send=is_first_send,
+				submission_state=state,
+			)
+		)
+		ENCODED_SEND_TASKS.add(task)
+		state["send_task"] = task
+		SUBMISSION_TASKS[batch_id] = task
+
+		def _clear_send_task(completed_task: asyncio.Task) -> None:
+			ENCODED_SEND_TASKS.discard(completed_task)
+			if SUBMISSION_TASKS.get(batch_id) is completed_task:
+				SUBMISSION_TASKS.pop(batch_id, None)
+			if state.get("send_task") is completed_task:
+				state.pop("send_task", None)
+
+		task.add_done_callback(_clear_send_task)
+		return task
+
+
 async def _handle_send_encoded(
 	callback: CallbackQuery,
 	state_key: tuple[int, int],
 	state: dict[str, Any],
 ) -> None:
-	owner_user_id = int(state.get("owner_user_id", 0))
-	is_first_send = int(state.get("sent_revision", 0)) == 0
-	# if owner_user_id not in ENCODED_FORWARD_WHITELIST_USER_IDS:
-	# 	await callback.answer("你没有送出权限", show_alert=True)
-	# 	return
-
-	revision = int(state.get("revision", 1))
-	if str(state.get("send_status", "idle")) == "sending":
-		await callback.answer("正在送出，请勿重复点击")
-		return
-	if int(state.get("sent_revision", 0)) == revision:
-		await callback.answer("当前版本已经送出")
-		return
-
-	encoded_snapshot = str(state.get("encoded", ""))
-	if not encoded_snapshot:
-		await callback.answer("当前密文无效，请重新上传", show_alert=True)
-		return
-	await _wait_for_pending_thumbnails(list(state.get("items", [])))
-	items_snapshot = [dict(item) for item in state.get("items", [])]
-	batch_content_snapshot = str(state.get("batch_content", "") or "").strip()
-	if not items_snapshot:
-		await callback.answer("当前媒体列表为空", show_alert=True)
-		return
-	backup_enabled = os.getenv("USERBOT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
-	destination_id = getattr(active_userbot, "user_id", None)
-	if backup_enabled and not destination_id:
-		state["send_confirm_pending"] = True
-		await callback.answer("停机坪尚未就绪，本批次尚未确认。请稍后再次确认送出。", show_alert=True)
-		return
-	batch_id = str(state.get("batch_id", "") or "").strip()
-	if not batch_id:
-		batch_id = secrets.token_urlsafe(12)
-		state["batch_id"] = batch_id
-
 	try:
-		conflicts = await received_media_store.claim_batch(
-			items_snapshot, owner_user_id, batch_id,
-			backup_route=(bot.id, destination_id) if backup_enabled else None,
-		)
+		await _submit_encoded(state_key, state)
 	except Exception as exc:
-		await callback.message.edit_reply_markup(
-			reply_markup=await _build_controls_keyboard(state, encoded_snapshot),
-		)
-		await callback.answer(f"媒体确认失败：{exc}", show_alert=True)
+		await callback.answer(str(exc), show_alert=True)
 		return
-	if conflicts:
-		await callback.message.edit_reply_markup(
-			reply_markup=await _build_controls_keyboard(state, encoded_snapshot),
-		)
-		await callback.answer(
-			"本批次包含已经送出或正在送出的媒体，请取消后重新上传。",
-			show_alert=True,
-		)
-		
-		return
-
-	state["send_status"] = "sending"
-	task = asyncio.create_task(
-		_send_encoded_snapshot(
-			state_key=state_key,
-			revision=revision,
-			owner_user_id=owner_user_id,
-			batch_id=batch_id,
-			encoded=encoded_snapshot,
-			items=items_snapshot,
-			batch_content=batch_content_snapshot,
-			selected_tags=list(state.get("selected_tags", [])),
-			is_first_send=is_first_send,
-		)
-	)
-	ENCODED_SEND_TASKS.add(task)
-	state["send_task"] = task
-
-	def _clear_send_task(completed_task: asyncio.Task) -> None:
-		ENCODED_SEND_TASKS.discard(completed_task)
-		if state.get("send_task") is completed_task:
-			state.pop("send_task", None)
-
-	task.add_done_callback(_clear_send_task)
 	try:
 		await callback.answer("正在送出")
 	except Exception as exc:
 		print(f"[ENCODED_FORWARD] confirmation committed, callback reply failed: {exc}", flush=True)
 	try:
 		await callback.message.edit_reply_markup(
-			reply_markup=await _build_controls_keyboard(state, encoded_snapshot),
+			reply_markup=await _build_controls_keyboard(state, str(state["encoded"])),
 		)
 	except Exception as exc:
 		print(f"[ENCODED_FORWARD] sending keyboard update failed: {exc}", flush=True)
@@ -3956,11 +4040,7 @@ async def _update_upload_panel(message: Message, session: dict[str, Any]) -> Non
 	session["panel_message_id"] = panel.message_id
 
 
-async def _finish_upload(
-	key: tuple[int, int],
-	message: Message,
-	session: dict[str, Any],
-) -> None:
+def _build_batch_state(owner_user_id: int, session: dict[str, Any]) -> dict[str, Any]:
 	items = list(session.get("items", []))
 	if not items:
 		raise ValueError("尚未收到媒体")
@@ -3975,8 +4055,8 @@ async def _finish_upload(
 	)
 
 	state = {
-		"owner_user_id": key[1],
-		"user_id": key[1],
+		"owner_user_id": owner_user_id,
+		"user_id": owner_user_id,
 		"file_id": items[0]["file_id"],
 		"file_type": items[0]["file_type"],
 		"items": items,
@@ -3999,6 +4079,18 @@ async def _finish_upload(
 	token, encoded, parsed = _build_token_and_encoded(state)
 	state["token"] = token
 	state["encoded"] = encoded
+	state["parsed"] = parsed
+	return state
+
+
+async def _finish_upload(
+	key: tuple[int, int],
+	message: Message,
+	session: dict[str, Any],
+) -> None:
+	state = _build_batch_state(key[1], session)
+	encoded = state["encoded"]
+	parsed = state.pop("parsed")
 	display_text = await _build_display(parsed, encoded)
 	markup = await _build_controls_keyboard(state, encoded)
 	panel_message_id = session.get("panel_message_id")
@@ -4138,7 +4230,7 @@ async def _process_queued_media(
 	lock = USER_MEDIA_LOCKS.setdefault(key, asyncio.Lock())
 
 	async with lock:
-		session = UPLOAD_SESSIONS.get(key)
+		session = expected_session if expected_session.get("autopost") else UPLOAD_SESSIONS.get(key)
 		if session is not expected_session:
 			return
 		file_type, file_id = _extract_media_info(message)
@@ -4162,7 +4254,8 @@ async def _process_queued_media(
 		session["items"].append(item)
 		session["processed_count"] = int(session.get("processed_count", 0)) + 1
 
-		await _update_upload_panel(message, session)
+		if not session.get("autopost"):
+			await _update_upload_panel(message, session)
 
 	forward_task = MediaForwardTask(
 		from_chat_id=int(message.chat.id),
@@ -5780,6 +5873,11 @@ def _next_daily_maintenance_time(now: datetime) -> datetime:
 		second=0,
 		microsecond=0,
 	)
+	# Bound the stagger to the time between the daily start and midnight.
+	midnight = (next_run + timedelta(days=1)).replace(hour=0, minute=0)
+	remaining_seconds = int((midnight - next_run).total_seconds())
+	offset_seconds = (int(TERMINAL_ID or 0) * 600) % remaining_seconds
+	next_run += timedelta(seconds=offset_seconds)
 	if next_run <= now:
 		next_run += timedelta(days=1)
 	return next_run
@@ -7584,6 +7682,166 @@ class UserbotRecoveryMediaFilter(BaseFilter):
 			return False
 
 
+def _parse_autopost_caption(caption: str | None) -> dict[str, Any] | None:
+	try:
+		value = json.loads(caption or "")
+	except (ValueError, TypeError):
+		return None
+	if not isinstance(value, dict) or value.get("action") != "autopost":
+		return None
+	description, tags = value.get("description", ""), value.get("tag", [])
+	if not isinstance(description, str) or not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+		raise ValueError('autopost 格式错误：description 必须是字符串，tag 必须是字符串数组')
+	return {"batch_content": description, "tag_dic": _ordered_tags(_normalize_tag_list(tags))}
+
+
+def _autopost_batch_id(message: Message) -> str:
+	identity = f"{bot.id}:{message.chat.id}:{message.from_user.id}:{getattr(message, 'media_group_id', None) or message.message_id}"
+	return "auto_" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+
+
+async def _run_autopost(messages: list[Message], config: dict[str, Any], *, retry_state: dict[str, Any] | None = None) -> None:
+	message = messages[0]
+	batch_id = _autopost_batch_id(message)
+	# Telegram redeliveries reuse the original batch and never trigger a new submission.
+	if retry_state is None and await received_media_store.get_submission(batch_id):
+		return
+	session = {"items": [], "processed_count": 0, "autopost": True, **config}
+	state = retry_state or {
+		"autopost": True, "owner_user_id": message.from_user.id, "batch_id": batch_id,
+		"stage": "preparing", "config": config,
+		"source_messages": [member.model_dump(mode="json", exclude_none=True) for member in messages],
+	}
+	try:
+		await received_media_store.save_submission(batch_id, state)
+		if await blacklist_store.is_blocked(message.from_user.id):
+			return
+		seen = set()
+		for member in messages:
+			unique_id = _extract_media_unique_id(member)
+			if unique_id in seen or await received_media_store.is_accepted(unique_id):
+				continue
+			seen.add(unique_id)
+			if len(session["items"]) >= MAX_BATCH_MEDIA:
+				break
+			await _process_queued_media(member, session)
+		if not session["items"]:
+			state.update(stage="duplicate", send_status="idle")
+			await received_media_store.save_submission(batch_id, state)
+			await message.reply("本批媒体全部重复，未发布，也未发放奖励。")
+			return
+		await _wait_for_pending_thumbnails(session["items"])
+		state = _build_batch_state(message.from_user.id, session)
+		state.update(autopost=True, batch_id=batch_id, stage="ready")
+		await received_media_store.save_submission(batch_id, state)
+		await _submit_encoded(None, state)
+	except Exception as exc:
+		if state is not None:
+			state.update(send_status="failed", last_error=str(exc))
+			await received_media_store.save_submission(batch_id, state)
+		await message.reply(f"❌ 自动发布失败：{exc}\n批次编号：{batch_id}\n重试：/autopost_retry {batch_id}", parse_mode=None)
+
+
+async def _flush_autopost_album(key: tuple[int, int, str], album: dict[str, Any]) -> None:
+	try:
+		await asyncio.sleep(2)
+		album["closed"] = True
+		messages = sorted(album["messages"].values(), key=lambda member: member.message_id)
+		config, errors = None, []
+		for member in messages:
+			try:
+				config = _parse_autopost_caption(member.caption)
+			except ValueError as exc:
+				errors.append(str(exc))
+				continue
+			if config is not None:
+				break
+		if config is not None:
+			lock = SUBMISSION_LOCKS.setdefault("prepare:" + _autopost_batch_id(messages[0]), asyncio.Lock())
+			async with lock:
+				await _run_autopost(messages, config)
+		elif errors:
+			await messages[0].reply(errors[0], parse_mode=None)
+		else:
+			for member in messages:
+				await _on_manual_media(member)
+	except asyncio.CancelledError:
+		raise
+	except Exception as exc:
+		await next(iter(album["messages"].values())).reply(f"❌ 相册处理失败：{exc}", parse_mode=None)
+	finally:
+		if album.get("closed"):
+			album["messages"].clear()
+
+
+async def _collect_autopost_media(message: Message) -> bool:
+	group_id = getattr(message, "media_group_id", None)
+	if group_id:
+		key = (message.chat.id, message.from_user.id, str(group_id))
+		album = AUTOPOST_ALBUMS.get(key)
+		if album is None:
+			# Keep closed album tombstones bounded; durable batch IDs cover later redeliveries.
+			if len(AUTOPOST_ALBUMS) >= 2048:
+				for old_key, old_album in list(AUTOPOST_ALBUMS.items()):
+					if old_album.get("closed"):
+						AUTOPOST_ALBUMS.pop(old_key, None)
+			album = {"messages": {}, "closed": False}
+			AUTOPOST_ALBUMS[key] = album
+		if album["closed"] or message.message_id in album["messages"]:
+			return True
+		album["messages"][message.message_id] = message
+		if task := album.get("task"):
+			task.cancel()
+		task = asyncio.create_task(_flush_autopost_album(key, album))
+		album["task"] = task
+		ENCODED_SEND_TASKS.add(task)
+		task.add_done_callback(ENCODED_SEND_TASKS.discard)
+		return True
+	try:
+		config = _parse_autopost_caption(message.caption)
+	except ValueError as exc:
+		await message.reply(str(exc), parse_mode=None)
+		return True
+	if config is None:
+		return False
+	# Serialize duplicate deliveries while preparing thumbnails and the first checkpoint.
+	lock = SUBMISSION_LOCKS.setdefault("prepare:" + _autopost_batch_id(message), asyncio.Lock())
+	async with lock:
+		await _run_autopost([message], config)
+	return True
+
+
+@dp.message(Command("autopost_retry"), F.chat.type == "private")
+async def cmd_autopost_retry(message: Message) -> None:
+	if not message.from_user or await blacklist_store.is_blocked(message.from_user.id):
+		return
+	parts = (message.text or "").split(maxsplit=1)
+	state = await received_media_store.get_submission(parts[1].strip()) if len(parts) == 2 else None
+	if not state or not state.get("autopost") or state.get("owner_user_id") != message.from_user.id:
+		await message.reply("未找到你的自动发布批次。")
+		return
+	if state.get("stage") == "duplicate":
+		await message.reply("本批媒体全部重复，未发布，也未发放奖励。")
+		return
+	if state.get("stage") == "preparing":
+		lock = SUBMISSION_LOCKS.setdefault("prepare:" + state["batch_id"], asyncio.Lock())
+		async with lock:
+			latest = await received_media_store.get_submission(state["batch_id"])
+			if latest.get("stage") == "preparing":
+				members = [Message.model_validate(raw).as_(bot) for raw in latest["source_messages"]]
+				await _run_autopost(members, latest["config"], retry_state=latest)
+		return
+	if state.get("publication_started") and not state.get("forward_result", {}).get("ok"):
+		await message.reply("上次发送结果尚未确认，请联系管理员核查频道，避免重复发布。")
+		return
+	if state.get("send_status") == "sending":
+		state["send_status"] = "failed"
+	try:
+		await _submit_encoded(None, state)
+	except Exception as exc:
+		await message.reply(f"❌ 重试失败：{exc}", parse_mode=None)
+
+
 @dp.message(
 	F.chat.type == "private",
 	F.document | F.photo | F.video | F.audio | F.voice | F.animation | F.sticker,
@@ -7705,6 +7963,14 @@ def _extract_caption(message: Message) -> dict:
 	F.document | F.photo | F.video | F.audio | F.voice | F.animation | F.sticker,
 )
 async def on_media(message: Message) -> None:
+	if not message.from_user or await blacklist_store.is_blocked(int(message.from_user.id)):
+		return
+	if await _collect_autopost_media(message):
+		return
+	await _on_manual_media(message)
+
+
+async def _on_manual_media(message: Message) -> None:
 	if not message.from_user:
 		return
 	if await blacklist_store.is_blocked(int(message.from_user.id)):

@@ -543,7 +543,7 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_daily_cleanup_runs_regardless_of_backup_result_or_exception(self):
         self.ns.update(_send_daily_maintenance_notice=AsyncMock(), _run_scheduled_backup=AsyncMock(),
                        _execute_inactive_cleanup=AsyncMock(), DAILY_MAINTENANCE_HOUR=4,
-                       DAILY_MAINTENANCE_MINUTE=0, timedelta=__import__('datetime').timedelta)
+                       DAILY_MAINTENANCE_MINUTE=0, TERMINAL_ID=0, timedelta=__import__('datetime').timedelta)
         load_functions({'_daily_maintenance_worker', '_next_daily_maintenance_time'}, self.ns)
         for outcome in (False, True, RuntimeError('backup failed')):
             self.ns['_run_scheduled_backup'].side_effect = outcome if isinstance(outcome, Exception) else None
@@ -558,7 +558,7 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.ns.update(_send_daily_maintenance_notice=AsyncMock(),
                        _run_scheduled_backup=AsyncMock(side_effect=asyncio.CancelledError()),
                        _execute_inactive_cleanup=AsyncMock(), DAILY_MAINTENANCE_HOUR=4,
-                       DAILY_MAINTENANCE_MINUTE=0, timedelta=__import__('datetime').timedelta)
+                       DAILY_MAINTENANCE_MINUTE=0, TERMINAL_ID=0, timedelta=__import__('datetime').timedelta)
         load_functions({'_daily_maintenance_worker', '_next_daily_maintenance_time'}, self.ns)
         with patch('asyncio.sleep', new=AsyncMock()):
             with self.assertRaises(asyncio.CancelledError):
@@ -587,8 +587,8 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.ns.update(active_userbot=SimpleNamespace(user_id=55, get_media_identity=lambda e: ("document", 123)),
                        userbot_stock_forward_queue=None,
                        _wait_for_pending_thumbnails=AsyncMock(), _build_controls_keyboard=AsyncMock(),
-                       _send_encoded_snapshot=AsyncMock(), ENCODED_SEND_TASKS=set())
-        load_functions({"_handle_send_encoded", "_on_userbot_message"}, self.ns)
+                       _send_encoded_snapshot=AsyncMock(), ENCODED_SEND_TASKS=set(), SUBMISSION_LOCKS={}, SUBMISSION_TASKS={}, secrets=secrets)
+        load_functions({"_handle_send_encoded", "_submit_encoded", "_on_userbot_message"}, self.ns)
         callback.answer.side_effect = RuntimeError("query is too old")
         with patch.dict(os.environ, USERBOT_ENABLED="true"):
             await self.ns["_handle_send_encoded"](callback, (owner, 8), state)

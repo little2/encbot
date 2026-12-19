@@ -36,7 +36,9 @@ class UserExpireStore(Protocol):
     async def list_users(self) -> dict[int, UserExpire]: ...
     async def sync_members(self, user_ids: list[int], timestamp: int) -> tuple[int, int]: ...
     async def extend_minutes(self, user_id: int, minutes: int,
-                             group_message_timestamp: int | None = None) -> UserExpire: ...
+                             group_message_timestamp: int | None = None,
+                             *, reward_key: str | None = None) -> UserExpire: ...
+    async def get_reward_minutes(self, reward_key: str) -> int: ...
     async def consume_minutes(self, user_id: int, minutes: int) -> UserExpire | None: ...
     async def refund_minutes(self, user_id: int, minutes: int) -> UserExpire | None: ...
 
@@ -281,7 +283,8 @@ class _UserExpireStore:
         return len(normalized_user_ids) - updated, updated
 
     async def extend_minutes(self, user_id: int, minutes: int,
-                             group_message_timestamp: int | None = None) -> UserExpire:
+                             group_message_timestamp: int | None = None,
+                             *, reward_key: str | None = None) -> UserExpire:
         now = int(time.time())
         async with self.database.transaction(write=True) as conn:
             # The no-op upsert locks existing/new rows and returns the latest
@@ -292,10 +295,26 @@ class _UserExpireStore:
                 ON CONFLICT(user_id) DO UPDATE SET user_id = excluded.user_id
                 RETURNING *
             """, int(user_id), now)
+            if reward_key:
+                granted = await conn.fetchrow("""
+                    INSERT INTO upload_reward (reward_key, user_id) VALUES ($1, $2)
+                    ON CONFLICT(reward_key) DO NOTHING RETURNING user_id
+                """, str(reward_key), int(user_id))
+                if granted is None:
+                    return _user(row)
             base = max(now, int(row["expire_timestamp"]))
             expiration = max(base, min(base + max(0, int(minutes)) * 60,
                                        now + MAX_HP_CAPACITY_MINUTES * 60))
-            return await self._update(conn, user_id, expiration, group_message_timestamp)
+            result = await self._update(conn, user_id, expiration, group_message_timestamp)
+            if reward_key:
+                await conn.execute("UPDATE upload_reward SET added_minutes=$1 WHERE reward_key=$2",
+                                   max(0, (expiration - base) // 60), str(reward_key))
+            return result
+
+    async def get_reward_minutes(self, reward_key: str) -> int:
+        async with self.database.transaction() as conn:
+            row = await conn.fetchrow("SELECT added_minutes FROM upload_reward WHERE reward_key=$1", reward_key)
+            return int(row["added_minutes"]) if row else 0
 
     async def consume_minutes(self, user_id: int, minutes: int) -> UserExpire | None:
         async with self.database.transaction(write=True) as conn:
@@ -493,6 +512,12 @@ async def _initialize_schema(conn, backend):
             user_id BIGINT PRIMARY KEY, expire_timestamp BIGINT NOT NULL,
             update_timestamp BIGINT NOT NULL, group_message_timestamp BIGINT NOT NULL DEFAULT 0,
             subscription_status BIGINT NOT NULL DEFAULT 0
+        )
+    """)
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS upload_reward (
+            reward_key TEXT PRIMARY KEY, user_id BIGINT NOT NULL,
+            added_minutes BIGINT NOT NULL DEFAULT 0
         )
     """)
     await conn.execute("""

@@ -15,6 +15,9 @@ SOURCE = Path(__file__).resolve().parents[1] / "main_airport.py"
 
 
 def load_function(name, namespace):
+    if name == "_handle_send_encoded":
+        namespace.update(asyncio=asyncio, SUBMISSION_LOCKS={}, SUBMISSION_TASKS={})
+        load_function("_submit_encoded", namespace)
     if name == "_upload_userbot_backup":
         namespace.setdefault("_request_stock_backup", AsyncMock(return_value=None))
     namespace.setdefault("TelegramFileId", TelegramFileId)
@@ -177,7 +180,7 @@ class AirportMediaForwardTests(unittest.TestCase):
                     store.claim_batch.assert_not_awaited()
                     self.assertTrue(state["send_confirm_pending"])
                     self.assertEqual(state["send_status"], "idle")
-                    self.assertIn("尚未确认", callback.answer.await_args.args[0])
+                    self.assertIn("尚未就绪", callback.answer.await_args.args[0])
                 else:
                     store.claim_batch.assert_awaited_once_with(
                         state["items"], 7, "batch", backup_route=(101, 123) if setting == "true" else None,

@@ -41,6 +41,24 @@ def media(unique_id, message_id, *, file_id=None):
 
 
 class AirportStoreContract:
+    async def test_waiting_user_backup_has_priority_and_background_can_get_a_turn(self):
+        store = self.stores.received_media
+        ordinary, requested = media("a-ordinary", 1), media("z-requested", 2)
+        await store.claim_batch([ordinary, requested], 7, "priority", backup_route=(33, 44))
+        requested["_delivery"] = dict(id="request.1", runway_id=33, receiver_id=7,
+                                      minutes=5, deadline=NOW + 3600)
+        await store.reserve_backup(33, 44, requested)
+        async with self.stores._database.transaction(write=True) as conn:
+            await conn.execute("UPDATE userbot_backup_job SET retry_at=0")
+        first = await store.reserve_backup(33, 44)
+        self.assertEqual(first["file_unique_id"], "z-requested")
+        self.assertTrue(first["has_waiting_delivery"])
+        async with self.stores._database.transaction(write=True) as conn:
+            await conn.execute("UPDATE userbot_backup_job SET retry_at=0")
+        ordinary_turn = await store.reserve_backup(33, 44, prefer_user_deliveries=False)
+        self.assertEqual(ordinary_turn["file_unique_id"], "a-ordinary")
+        self.assertFalse(ordinary_turn["has_waiting_delivery"])
+
     async def test_recovery_progress_is_per_request_and_terminal_outcomes_do_not_regress(self):
         store = self.stores.received_media
         await store.record_recovery_progress("request.1", 7, 99, 3)

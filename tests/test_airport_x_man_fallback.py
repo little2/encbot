@@ -1,5 +1,6 @@
 import ast
 import asyncio
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -9,6 +10,11 @@ SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 
 
 def load(name, ns):
+    if name == '_request_x_man':
+        ns.update(nullcontext=nullcontext, RUNWAY_POLL_LOCKS={})
+        helper = next(n for n in ast.parse(SOURCE.read_text()).body
+                      if isinstance(n, ast.FunctionDef) and n.name == '_runway_poll_lock')
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(SOURCE), 'exec'), ns)
     tree = ast.parse(SOURCE.read_text())
     node = next(n for n in tree.body if isinstance(n, (ast.AsyncFunctionDef, ast.ClassDef)) and n.name == name)
     if isinstance(node, ast.AsyncFunctionDef):
@@ -21,7 +27,7 @@ class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def run_case(self, preferred_reply, fallback_reply='file', custom=False,
                        preferred=22, primary=11, backfill_error=False, report_progress=None):
         default = SimpleNamespace(send_message=AsyncMock(), forward_message=AsyncMock())
-        active = SimpleNamespace(send_message=AsyncMock(), forward_message=AsyncMock()) if custom else default
+        active = SimpleNamespace(id=202, send_message=AsyncMock(), forward_message=AsyncMock()) if custom else default
         ns = dict(asyncio=asyncio, Bot=object, Message=object, bot=default,
                   SharedConfig={'x_man_bot_id': primary, 'x_man_bot_id2': preferred},
                   X_MAN_REQUEST_LOCK=asyncio.Lock(), X_MAN_REPLY_TIMEOUT_SECONDS=.005,

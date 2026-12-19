@@ -1,7 +1,7 @@
 import ast
 import asyncio
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Awaitable, Callable
@@ -9,12 +9,19 @@ import unittest
 from unittest.mock import ANY, AsyncMock, call
 
 from tgfileid import TelegramFileId
+from utils.backup_scheduler import BackupScheduler
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "main_airport.py"
 
 
 def load_function(name, namespace):
+    if name in {"_request_x_man", "_forward_userbot_media"}:
+        namespace.setdefault("RUNWAY_POLL_LOCKS", {})
+        namespace.setdefault("nullcontext", nullcontext)
+        load_function("_runway_poll_lock", namespace)
+    if name == "_send_all_media_with_bot":
+        namespace.setdefault("BACKUP_JOB_SCHEDULER", BackupScheduler())
     if name == "_handle_send_encoded":
         namespace.update(asyncio=asyncio, SUBMISSION_LOCKS={}, SUBMISSION_TASKS={})
         load_function("_submit_encoded", namespace)
@@ -237,7 +244,7 @@ class AirportMediaForwardTests(unittest.TestCase):
             lock = asyncio.Lock()
 
             async def request(*args):
-                self.assertTrue(lock.locked())
+                self.assertFalse(lock.locked())
                 return recovery_result
 
             request_media = AsyncMock(side_effect=request)
@@ -311,7 +318,7 @@ class AirportMediaForwardTests(unittest.TestCase):
             }[file_type]
             notice = SimpleNamespace(edit_text=AsyncMock())
             bot_b = SimpleNamespace(id=101, send_message=AsyncMock(return_value=notice))
-            bot_d = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=77, username="runway_bot")))
+            bot_d = SimpleNamespace(id=77, get_me=AsyncMock(return_value=SimpleNamespace(id=77, username="runway_bot")))
             user_e = 123
             delivered = object()
 
@@ -536,7 +543,7 @@ class AirportMediaForwardTests(unittest.TestCase):
         async def run_case(reply, expected, custom_bot=False, send_error=False):
             default_bot = SimpleNamespace(send_message=AsyncMock())
             selected_bot = (
-                SimpleNamespace(send_message=AsyncMock(), get_updates=AsyncMock())
+                SimpleNamespace(id=202, send_message=AsyncMock(), get_updates=AsyncMock())
                 if custom_bot else default_bot
             )
             namespace = {

@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from utils.airport_async_stores import create_airport_stores
+from utils.backup_scheduler import BackupScheduler
 
 SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 
@@ -74,7 +75,7 @@ class RecoveryProgressTests(unittest.IsolatedAsyncioTestCase):
             Message=object, Any=object, Bot=object, os=os,
             TelegramFileId=SimpleNamespace(sending_type=lambda kind, file_id: kind),
             _normalize_receiver_chat_id=lambda receiver, **kwargs: receiver,
-            _album_kind=lambda kind: None, BACKUP_FORWARD_SEND_LOCK=asyncio.Lock(),
+            _album_kind=lambda kind: None, BACKUP_JOB_SCHEDULER=BackupScheduler(),
             MEDIA_VIEW_CONSUMPTION_MINUTES=5,
         )
         send_all = load('_send_all_media_with_bot', self.ns)

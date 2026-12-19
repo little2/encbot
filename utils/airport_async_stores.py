@@ -73,7 +73,8 @@ class ReceivedMediaStore(Protocol):
         self, items: list[dict], user_id: int, batch_id: str, *,
         backup_route: tuple[int, int] | None = None,
     ) -> list[str]: ...
-    async def reserve_backup(self, tower_id: int, userbot_id: int, item: dict | None = None) -> dict | None: ...
+    async def reserve_backup(self, tower_id: int, userbot_id: int, item: dict | None = None,
+                             *, prefer_user_deliveries: bool = True) -> dict | None: ...
     async def begin_backup_send(self, job: dict) -> bool: ...
     async def next_delivery(self, tower_id: int, userbot_id: int) -> dict | None: ...
     async def claim_delivery(self, key: str) -> bool: ...
@@ -587,7 +588,7 @@ class _ReceivedMediaStore:
         """, tower_id, userbot_id, item["file_unique_id"], item["file_id"],
              item["file_type"], secrets.token_urlsafe(18), int(required))
 
-    async def reserve_backup(self, tower_id, userbot_id, item=None):
+    async def reserve_backup(self, tower_id, userbot_id, item=None, *, prefer_user_deliveries=True):
         """Lease one upload. An expired lease survives a worker/process restart."""
         now = int(time.time())
         async with self.database.transaction(write=True) as conn:
@@ -611,11 +612,19 @@ class _ReceivedMediaStore:
                     return {**dict(row), "since": row["first_attempt"], "lookup_only": True}
             else:
                 row = await conn.fetchrow("""
-                    SELECT * FROM userbot_backup_job WHERE tower_id=$1 AND userbot_id=$2
+                    SELECT userbot_backup_job.*, EXISTS (
+                        SELECT 1 FROM userbot_delivery d WHERE d.receipt_tag=userbot_backup_job.receipt_tag
+                        AND d.status='waiting') AS has_waiting_delivery
+                    FROM userbot_backup_job WHERE tower_id=$1 AND userbot_id=$2
                         AND retry_at <= $3 AND (required=1 OR EXISTS (
                             SELECT 1 FROM userbot_delivery d WHERE d.receipt_tag=userbot_backup_job.receipt_tag
-                            AND d.status='waiting')) ORDER BY retry_at, file_unique_id LIMIT 1
-                """, tower_id, userbot_id, now)
+                            AND d.status='waiting'))
+                    ORDER BY CASE WHEN EXISTS (
+                        SELECT 1 FROM userbot_delivery d WHERE d.receipt_tag=userbot_backup_job.receipt_tag
+                        AND d.status='waiting') THEN CAST($4 AS INTEGER) ELSE CAST($5 AS INTEGER) END,
+                        retry_at, file_unique_id LIMIT 1
+                """, tower_id, userbot_id, now,
+                     0 if prefer_user_deliveries else 1, 1 if prefer_user_deliveries else 0)
                 if row is None:
                     return None
             leased = await conn.fetchrow("""

@@ -28,6 +28,7 @@ import tempfile
 
 from time import monotonic
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from io import BytesIO
@@ -37,6 +38,7 @@ from typing import Any, Awaitable, Callable
 from types import SimpleNamespace
 
 from utils.bot_cache import BotCache
+from utils.backup_scheduler import BackupScheduler
 from utils.async_locks import TaskReentrantLock
 
 BOT_CACHE_MAX_SIZE = 5
@@ -610,6 +612,8 @@ AIRPORT_QUIZ_QUESTIONS = (
 JOIN_MODE = "invite"  # 可选值: "invite" 或 "request"
 
 BACKUP_FORWARD_SEND_LOCK = asyncio.Lock()
+RUNWAY_POLL_LOCKS: dict[int, asyncio.Lock] = {}
+BACKUP_JOB_SCHEDULER = BackupScheduler(max_active=2, foreground_burst=5)
 ENCODED_FORWARD_SEND_LOCK = TaskReentrantLock()
 INACTIVE_CLEANUP_LOCK = asyncio.Lock()
 GROUP_MEMBER_SYNC_LOCK = asyncio.Lock()
@@ -1474,11 +1478,10 @@ async def _ask_media_by_type(
 	# chat_id = 7485812665
 	# file_id = "BAACAgUAAxkBAAINwmrlpgxDhMiacHKhRjYkpVcK4KLrAAKkAQACfieoVU45E5GMHULFPQQ"
 	try:
-		async with BACKUP_FORWARD_SEND_LOCK:
 
-			file_unique_id = TelegramFileId.file_id_to_unique_id(file_id)
-			x_man_reply = await _request_x_man(file_unique_id)
-			return None
+		file_unique_id = TelegramFileId.file_id_to_unique_id(file_id)
+		x_man_reply = await _request_x_man(file_unique_id)
+		return None
 
 			# if file_type == "document":
 			# 	result = await from_bot.send_document(chat_id=chat_id, document=file_id)
@@ -1566,6 +1569,10 @@ def _is_invalid_media_reference_error(exc: TelegramBadRequest) -> bool:
 		"file reference invalid",
 		"file is temporarily unavailable",
 	))
+
+
+def _runway_poll_lock(active_bot: Bot):
+	return RUNWAY_POLL_LOCKS.setdefault(int(active_bot.id), asyncio.Lock())
 
 
 async def _runway_messages(active_bot, timeout):
@@ -1664,7 +1671,8 @@ async def _request_x_man(
 		return None
 
 	await report("⏳ 等候制造厂请求通道")
-	async with X_MAN_REQUEST_LOCK:
+	reply_lock = _runway_poll_lock(active_bot) if active_bot is not bot else nullcontext()
+	async with X_MAN_REQUEST_LOCK, reply_lock:
 		preferred_failed = False
 		for target_id in targets:
 			factory = "第二制造厂" if target_id == preferred_id else "原制造厂"
@@ -1735,28 +1743,31 @@ async def _forward_userbot_media(
 	username = str(info.username or "").strip().lstrip("@")
 	destination = f"@{username}" if username else int(info.id)
 	userbot_id = int(userbot.user_id)
-	pending_reply = None
-	if active_bot is bot:
-		pending_reply = asyncio.get_running_loop().create_future()
-		BACKUP_MAN_PENDING_REPLY = pending_reply
-		BACKUP_MAN_PENDING_FILE_UNIQUE_ID = file_unique_id
-		BACKUP_MAN_PENDING_USERBOT_ID = userbot_id
-	try:
-		source_username = bot_name if int(chat_id) == bot.id else None
-		receipt_tag = secrets.token_urlsafe(18) if pending_reply is None else None
-		await userbot.forward_stored_message(
-			chat_id, message_id, destination, source_username=source_username, receipt_tag=receipt_tag,
-		)
-		if pending_reply is None:
-			file_id = await _wait_for_userbot_media_with_bot(active_bot, file_unique_id, userbot_id, receipt_tag)
-		else:
-			file_id = await asyncio.wait_for(pending_reply, timeout=BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
-		return file_id if file_id != "na" else None
-	finally:
-		if pending_reply is not None and BACKUP_MAN_PENDING_REPLY is pending_reply:
-			BACKUP_MAN_PENDING_REPLY = None
-			BACKUP_MAN_PENDING_FILE_UNIQUE_ID = None
-			BACKUP_MAN_PENDING_USERBOT_ID = None
+	# Protect main-bot globals or a dynamic bot's entire send/poll exchange.
+	reply_lock = BACKUP_FORWARD_SEND_LOCK if active_bot is bot else _runway_poll_lock(active_bot)
+	async with reply_lock:
+		pending_reply = None
+		if active_bot is bot:
+			pending_reply = asyncio.get_running_loop().create_future()
+			BACKUP_MAN_PENDING_REPLY = pending_reply
+			BACKUP_MAN_PENDING_FILE_UNIQUE_ID = file_unique_id
+			BACKUP_MAN_PENDING_USERBOT_ID = userbot_id
+		try:
+			source_username = bot_name if int(chat_id) == bot.id else None
+			receipt_tag = secrets.token_urlsafe(18) if pending_reply is None else None
+			await userbot.forward_stored_message(
+				chat_id, message_id, destination, source_username=source_username, receipt_tag=receipt_tag,
+			)
+			if pending_reply is None:
+				file_id = await _wait_for_userbot_media_with_bot(active_bot, file_unique_id, userbot_id, receipt_tag)
+			else:
+				file_id = await asyncio.wait_for(pending_reply, timeout=BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
+			return file_id if file_id != "na" else None
+		finally:
+			if pending_reply is not None and BACKUP_MAN_PENDING_REPLY is pending_reply:
+				BACKUP_MAN_PENDING_REPLY = None
+				BACKUP_MAN_PENDING_FILE_UNIQUE_ID = None
+				BACKUP_MAN_PENDING_USERBOT_ID = None
 
 
 async def _request_stock_backup(userbot, job, report):
@@ -2036,24 +2047,47 @@ async def _resume_userbot_delivery(userbot, row):
 		await bot.send_message(row["receiver_id"], text)
 
 
-async def _userbot_backup_worker(userbot):
+async def _userbot_delivery_worker(userbot):
+	"""Resume user deliveries independently of slow ordinary uploads."""
+	while True:
+		try:
+			if userbot.user_id:
+				delivery = await received_media_store.next_delivery(bot.id, userbot.user_id)
+				if delivery:
+					async with BACKUP_JOB_SCHEDULER.foreground():
+						await _resume_userbot_delivery(userbot, delivery)
+		except Exception as exc:
+			print(f"[USERBOT_DELIVERY] pending delivery: {exc}", flush=True)
+		await asyncio.sleep(5)
+
+
+async def _userbot_backup_upload_worker(userbot):
 	async def report(stage):
 		print(f"[USERBOT_BACKUP] {stage}", flush=True)
 
+	user_backup_streak = 0
 	while True:
 		job = None
 		try:
 			if userbot.user_id:
-				async with BACKUP_FORWARD_SEND_LOCK:
-					delivery = await received_media_store.next_delivery(bot.id, userbot.user_id)
-					if delivery:
-						await _resume_userbot_delivery(userbot, delivery)
-					job = await received_media_store.reserve_backup(bot.id, userbot.user_id)
+				async with BACKUP_JOB_SCHEDULER.background():
+					# Lease after admission so queueing cannot consume the 300-second lease.
+					job = await received_media_store.reserve_backup(
+						bot.id, userbot.user_id, prefer_user_deliveries=user_backup_streak < 5,
+					)
 					if job:
+						user_backup_streak = user_backup_streak + 1 if job.get("has_waiting_delivery") else 0
 						await asyncio.wait_for(_upload_userbot_backup(userbot, job, report), timeout=180)
 		except Exception as exc:
 			print(f"[USERBOT_BACKUP] pending upload: {exc}", flush=True)
 		await asyncio.sleep(MEDIA_FORWARD_INTERVAL_SECONDS if job else 5)
+
+
+async def _userbot_backup_worker(userbot):
+	# Child loops are cancelled and drained together before the database closes.
+	async with asyncio.TaskGroup() as tasks:
+		tasks.create_task(_userbot_delivery_worker(userbot), name="userbot_delivery")
+		tasks.create_task(_userbot_backup_upload_worker(userbot), name="userbot_backup_upload")
 
 
 class SendingBotUnavailableError(RuntimeError):
@@ -2237,7 +2271,7 @@ async def _send_all_media_with_bot(
 						runway_id=sending_bot.id, deadline=data["_deadline"], minutes=MEDIA_VIEW_CONSUMPTION_MINUTES,
 					)
 				await report_progress("⏳ 等候塔台调度1️⃣")
-				async with BACKUP_FORWARD_SEND_LOCK:
+				async with BACKUP_JOB_SCHEDULER.foreground():
 					delivered = bool(await _request_backup_man(
 						item_data, sending_bot, report_progress=report_progress, accept_file_id=deliver,
 					))
@@ -2248,7 +2282,7 @@ async def _send_all_media_with_bot(
 					records = await received_media_store.get_by_file_id(file_id)
 					uid = records[0]["file_unique_id"] if records else TelegramFileId.file_id_to_unique_id(file_id)
 				await report_progress("⏳ 等候制造厂调度")
-				async with BACKUP_FORWARD_SEND_LOCK:
+				async with BACKUP_JOB_SCHEDULER.foreground():
 					await report_progress("🛠 申请班机恢复")
 					replacement = await _request_x_man(uid, sending_bot, report_progress=report_progress)
 				if replacement:

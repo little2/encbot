@@ -37,6 +37,7 @@ from typing import Any, Awaitable, Callable
 from types import SimpleNamespace
 
 from utils.bot_cache import BotCache
+from utils.async_locks import TaskReentrantLock
 
 BOT_CACHE_MAX_SIZE = 5
 BOT_CACHE_IDLE_SECONDS = 1800
@@ -609,7 +610,7 @@ AIRPORT_QUIZ_QUESTIONS = (
 JOIN_MODE = "invite"  # 可选值: "invite" 或 "request"
 
 BACKUP_FORWARD_SEND_LOCK = asyncio.Lock()
-ENCODED_FORWARD_SEND_LOCK = asyncio.Lock()
+ENCODED_FORWARD_SEND_LOCK = TaskReentrantLock()
 INACTIVE_CLEANUP_LOCK = asyncio.Lock()
 GROUP_MEMBER_SYNC_LOCK = asyncio.Lock()
 async def _telegram_call_with_retry(
@@ -3002,26 +3003,28 @@ async def _send_encoded_preview_message(
 			),
 		)
 
-	album = await send_call(
-		"send preview album",
-		lambda: bot.send_media_group(
-			chat_id=chat_id,
-			message_thread_id=thread_id,
-			media=media,
-		),
-	)
-	await batch_view_store.record(batch_id, user_id)
-	return await send_call(
-		"send encoded text",
-		lambda: bot.send_message(
-			chat_id=chat_id,
-			message_thread_id=thread_id,
-			text=display_text,
-			reply_markup=display_keyboard,
-			parse_mode="HTML",
-			reply_to_message_id=album[-1].message_id,
-		),
-	)
+	# Hold the shared send lock across both requests; nested retry calls reuse it.
+	async with ENCODED_FORWARD_SEND_LOCK:
+		album = await send_call(
+			"send preview album",
+			lambda: bot.send_media_group(
+				chat_id=chat_id,
+				message_thread_id=thread_id,
+				media=media,
+			),
+		)
+		await batch_view_store.record(batch_id, user_id)
+		return await send_call(
+			"send encoded text",
+			lambda: bot.send_message(
+				chat_id=chat_id,
+				message_thread_id=thread_id,
+				text=display_text,
+				reply_markup=display_keyboard,
+				parse_mode="HTML",
+				reply_to_message_id=album[-1].message_id,
+			),
+		)
 
 
 async def _get_batch_preview_message_settings(
@@ -3112,11 +3115,17 @@ async def _forward_encoded_if_whitelisted(
 		steps = submission_state.setdefault("publish_steps", {})
 		step = f"{submission_state.get('revision', 1)}:{step}"
 		previous = steps.get(step, {})
-		if previous.get("message_id"):
+
+		def restore_message(record):
 			return SimpleNamespace(
-				message_id=previous["message_id"], chat=SimpleNamespace(id=previous["chat_id"]),
-				photo=[SimpleNamespace(file_id=value) for value in previous.get("photos", [])],
+				message_id=record["message_id"], chat=SimpleNamespace(id=record["chat_id"]),
+				photo=[SimpleNamespace(file_id=value) for value in record.get("photos", [])],
 			)
+
+		if "messages" in previous:
+			return [restore_message(record) for record in previous["messages"]]
+		if previous.get("message_id"):
+			return restore_message(previous)
 		if previous.get("started"):
 			raise RuntimeError("频道发送结果尚未确认，需要管理员核查")
 		steps[step] = {"started": True}
@@ -3127,10 +3136,17 @@ async def _forward_encoded_if_whitelisted(
 			steps.pop(step, None)  # Telegram explicitly rejected the request.
 			await received_media_store.save_submission(batch_id, submission_state)
 			raise
-		steps[step] = {
-			"message_id": sent.message_id, "chat_id": sent.chat.id,
-			"photos": [photo.file_id for photo in (getattr(sent, "photo", None) or [])],
-		}
+
+		def record_message(message):
+			return {
+				"message_id": message.message_id, "chat_id": message.chat.id,
+				"photos": [photo.file_id for photo in (getattr(message, "photo", None) or [])],
+			}
+
+		steps[step] = (
+			{"messages": [record_message(message) for message in sent]}
+			if isinstance(sent, list) else record_message(sent)
+		)
 		await received_media_store.save_submission(batch_id, submission_state)
 		return sent
 

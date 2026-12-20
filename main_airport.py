@@ -66,6 +66,7 @@ from aiogram.exceptions import (
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import BaseFilter, Command, CommandObject
+from aiogram.methods import GetUpdates
 from aiogram.types import FSInputFile
 from aiogram.types import User, BotCommand, BotCommandScopeAllPrivateChats, BufferedInputFile, CallbackQuery, ChatJoinRequest, ChatMemberUpdated, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.types import (
@@ -179,7 +180,7 @@ TERMINAL_ID = SharedConfig.get("id", "")
 BOT_TOKEN = ""  # 在异步启动时按 BOT_TOKEN/BOT_NAME、数据库、共享配置顺序解析。
 BOT_NAME = ""
 BOT_RESTART_EVENT: asyncio.Event | None = None
-BOT_RESTART_PROPERTIES: dict[str, Any] | None = None
+BOT_RESTART_RESULT: dict[str, Any] | None = None
 
 RUNWAY_BOT_TOKEN = SharedConfig.get("runway_bot_token", "")
 
@@ -202,8 +203,9 @@ def _get_shared_chat_config(name: str) -> dict[str, Any]:
 
 #取件码及预览发送群组
 
-async def _configure_terminal_channel(_bot_name: str) -> None:
+async def _configure_terminal_channel(_bot_name: str, main_bot: Bot | None = None) -> None:
 	global TERMINAL_CHANNEL_ID, TERMINAL_CHANNEL_THREAD_ID, AIRPORT_LOBBY_GROUP_ID
+	main_bot = main_bot if main_bot is not None else bot
 	terminal_chat_id = 0
 	terminal_thread_id = 0
 	lobby_chat_id = 0
@@ -225,32 +227,32 @@ async def _configure_terminal_channel(_bot_name: str) -> None:
 	TERMINAL_CHANNEL_ID = int(os.getenv("TERMINAL_CHANNEL_ID", terminal_chat_id))
 	TERMINAL_CHANNEL_THREAD_ID = int(os.getenv("TERMINAL_CHANNEL_THREAD_ID", terminal_thread_id))
 	if TERMINAL_CHANNEL_ID:
-		chat_lookup_bot = shadow_bot if shadow_bot is not None else bot
+		chat_lookup_bot = shadow_bot if shadow_bot is not None else main_bot
 		try:
 			terminal_chat = await _telegram_call_with_retry(
 				"get terminal linked chat",
 				lambda: chat_lookup_bot.get_chat(chat_id=TERMINAL_CHANNEL_ID),
 			)
 		except (TelegramBadRequest, TelegramForbiddenError) as exc:
-			if chat_lookup_bot is bot:
+			if chat_lookup_bot is main_bot:
 				raise RuntimeError(
 					f"无法读取航站频道 TERMINAL_CHANNEL_ID={TERMINAL_CHANNEL_ID}，"
-					f"查询机器人=@{_bot_name} (id={bot.id})。"
+					f"查询机器人=@{_bot_name} (id={main_bot.id})。"
 					"请确认频道 ID 正确，并将机器人加入该频道。"
 				) from exc
 			print(
 				f"⚠️ shadow_bot (id={chat_lookup_bot.id}) 无法读取航站频道 "
-				f"{TERMINAL_CHANNEL_ID}，改用主机器人 @{_bot_name} (id={bot.id})。",
+				f"{TERMINAL_CHANNEL_ID}，改用主机器人 @{_bot_name} (id={main_bot.id})。",
 				flush=True,
 			)
 			try:
 				terminal_chat = await _telegram_call_with_retry(
 					"get terminal linked chat with main bot",
-					lambda: bot.get_chat(chat_id=TERMINAL_CHANNEL_ID),
+					lambda: main_bot.get_chat(chat_id=TERMINAL_CHANNEL_ID),
 				)
 			except (TelegramBadRequest, TelegramForbiddenError) as fallback_exc:
 				raise RuntimeError(
-					f"主机器人 @{_bot_name} (id={bot.id}) 和 shadow_bot (id={chat_lookup_bot.id}) "
+					f"主机器人 @{_bot_name} (id={main_bot.id}) 和 shadow_bot (id={chat_lookup_bot.id}) "
 					f"均无法读取航站频道 TERMINAL_CHANNEL_ID={TERMINAL_CHANNEL_ID}。"
 					"请检查 .env 的频道 ID 覆盖配置，以及机器人是否已加入该频道。"
 				) from fallback_exc
@@ -401,7 +403,7 @@ class PrivateBotSenderLogMiddleware(BaseMiddleware):
 					# 为 user_id 增加或减少有效时间 second
 					user_id = json_data.get("user_id")
 					if user_id:
-						
+
 
 						user_expire = await user_expire_cache.extend_minutes(
 							user_id,
@@ -421,10 +423,10 @@ class PrivateBotSenderLogMiddleware(BaseMiddleware):
 								"""
 							)
 						)
-						
+
 			except json.JSONDecodeError:
 				pass
-			
+
 		return await handler(event, data)
 
 
@@ -929,7 +931,7 @@ async def _build_display(data: dict[str, Any], encoded: str) -> str:
 	start_char = "⟦["
 	end_char = "]⟧"
 
-	
+
 	batch_id = data.get('batch_id', '')
 	board_code = f"ztTowerBot_{batch_id}"
 
@@ -1040,7 +1042,7 @@ def _build_keyboard(encoded: str|None = None) -> InlineKeyboardMarkup:
 		)
 
 
-		
+
 
 	buttons.append(
 		InlineKeyboardButton(text="🎟 持码起飞", url=f"https://t.me/share/url?url={encoded}"),
@@ -1246,7 +1248,7 @@ def _build_tag_menu_keyboard(state: dict[str, Any]) -> InlineKeyboardMarkup:
 
 async def _build_controls_keyboard(state: dict[str, Any], encoded: str) -> InlineKeyboardMarkup:
 	no_forward = bool(state.get("no_forward", False))
-	
+
 	flash_seconds = int(state.get("flash_seconds", 0))
 	valid_mode = str(state.get("valid_mode", "perm"))
 	long_flash_seconds = int(state.get("video_flash_seconds", 60))
@@ -1267,7 +1269,7 @@ async def _build_controls_keyboard(state: dict[str, Any], encoded: str) -> Inlin
 			]
 		]
 	else:
-		
+
 		rows = [
 			[
 				InlineKeyboardButton(
@@ -1333,7 +1335,7 @@ async def _build_controls_keyboard(state: dict[str, Any], encoded: str) -> Inlin
 			text="🏷️ 标签",
 			callback_data="enc:tag:menu",
 		),
-	])	
+	])
 	# if len(encoded) <= 256:
 	# 	rows.append([
 	# 		InlineKeyboardButton(
@@ -1515,9 +1517,9 @@ async def _ask_media_by_type(
 		# 	if x_man_reply == "na":
 		# 		return False
 		# 	else:
-				
+
 		# 		return True
-				
+
 		# else:
 		# 	print(f"1326:{exc}",flush=True)
 		print(f"1326:{exc}",flush=True)
@@ -2035,7 +2037,7 @@ async def _resume_userbot_delivery(userbot, row):
 	except Exception as exc:
 		print(f"[USERBOT_DELIVERY] {key}: {exc}", flush=True)
 	if await received_media_store.settle_delivery(key, outcome, status):
-	
+
 		text = {
 			"sent": "✅ 等待恢复的资源已送达，使用原申请预留的飞行期限。",
 			"failed": "⚠️ 资源获取失败，已退回本项飞行期限。\n\n🎈 更多细节请见 https://telegra.ph/zfly-10-27 ",
@@ -2087,6 +2089,405 @@ async def _userbot_backup_worker(userbot):
 		tasks.create_task(_userbot_delivery_worker(userbot), name="userbot_delivery")
 		tasks.create_task(_userbot_backup_upload_worker(userbot), name="userbot_backup_upload")
 
+'''
+取得可用的机器人
+'''
+async def _get_bot_properties(*, include_environment: bool = True, excluded_tokens: set[str] | None = None,) -> dict[str, Any] | None:
+	"""Find the bot assigned to this terminal, in priority order.
+
+	When ``include_environment`` is false, the environment is skipped so a
+	failed environment-selected bot can be replaced by a database successor.
+	"""
+	global database_stores
+	excluded_tokens = excluded_tokens or set()
+
+	env_token = os.getenv("BOT_TOKEN", "").strip()
+	env_name = os.getenv("BOT_NAME", "").strip().lstrip("@")
+
+
+	if (
+		include_environment
+		and env_token
+		and env_name
+		and env_token not in excluded_tokens
+	):
+		return {
+			"bot_token": env_token,
+			"bot_username": env_name,
+			"source": "environment",
+		}
+
+	try:
+		terminal_id = int(TERMINAL_ID) or 0
+	except (TypeError, ValueError):
+		terminal_id = 0
+
+	if terminal_id:
+		try:
+			if database_stores is None:
+				database_stores = await create_airport_stores(
+					backend=os.getenv("DATABASE_BACKEND", "sqlite"),
+					sqlite_path=user_expire_db_path,
+					database_url=os.getenv("DATABASE_URL", ""),
+				)
+			async with database_stores._database.transaction(write=True) as conn:
+				row = await conn.fetchrow("""
+					SELECT bot_id, bot_username, bot_token FROM managed_bots
+					WHERE bot_group_id = $1 AND bot_status = 'used' AND bot_category = 'tower'
+					ORDER BY created_at ASC, bot_id ASC
+					LIMIT 1
+				""", terminal_id)
+				if row:
+					name = str(row["bot_username"] or "").strip().lstrip("@")
+					token = str(row["bot_token"] or "").strip()
+					if name and token:
+						return {
+							"bot_id": row["bot_id"],
+							"bot_token": token,
+							"bot_username": name,
+							"source": "database",
+						}
+
+
+		except Exception as exc:
+			print(f"⚠️ [BOT_TOKEN] 数据库查询/接任失败：{type(exc).__name__}。", flush=True)
+
+	shared_token = str(SharedConfig.get("my_bot_token", "") or "").strip()
+	shared_name = str(SharedConfig.get("my_bot_name", "") or "").strip().lstrip("@")
+
+	if shared_token and shared_name and shared_token not in excluded_tokens:
+		return {
+			"bot_token": shared_token,
+			"bot_username": shared_name,
+			"source": "shared_config",
+		}
+
+	raise RuntimeError("未找到完整机器人配置：请配置 BOT_TOKEN/BOT_NAME、managed_bots 或 SharedConfig")
+
+'''
+检查机器人的状态是否可用
+'''
+async def _check_bot_avalible(bot_token: str, bot_username : str|None = None, user_client = None ) -> dict[str, Any]:
+	'''
+	从各方面检查这个 telegram bot 是否可用
+	'''
+	new_bot = Bot(
+		token=bot_token,
+		session=telegram_session,
+		default=DefaultBotProperties(link_preview_is_disabled=True),
+	)
+	try:
+		me = await _telegram_call_with_retry("new bot get_me", new_bot.get_me)
+	except (TelegramUnauthorizedError, TelegramForbiddenError, TelegramNotFound) as exc:
+		return {"ok": False, "status": "error", "reason":str(exc)}
+	except Exception as exc:
+		return {"ok": False, "status": "other", "reason": str(exc)}
+
+	actual_name = str(getattr(me, "username", "") or "").strip().lstrip("@")
+	if bot_username and actual_name.lower() != bot_username.lower().lstrip("@"):
+		return {"ok": False, "status": "username_mismatch", "reason": "Bot username does not match the provided username"}
+
+	if user_client:
+		bot_by_user = await asyncio.wait_for(user_client.get_entity(actual_name), timeout=10)
+		from telethon import types
+
+		if not isinstance(bot_by_user, types.User) or not bot_by_user.bot:
+			return {"ok": False, "status": "not_bot", "reason": "not_bot"}
+
+		if bot_by_user.deleted:
+			return {"ok": False, "status":"deleted", "reason": "deleted"}
+
+		reasons = getattr(bot_by_user, "restriction_reason", None) or []
+		for reason in reasons:
+			reason_code = str(getattr(reason, "reason", "") or "").lower()
+			reason_text = str(getattr(reason, "text", "") or "")
+			if reason_code == "terms" or "violated telegram's terms of service" in reason_text.lower().replace("’", "'"):
+				return {
+					"ok": False,
+					"status": "terms_restricted",
+					"platform": getattr(reason, "platform", ""),
+					"reason": getattr(reason, "reason", ""),
+					"text": reason_text,
+				}
+
+		if getattr(bot_by_user, "restricted", False) or reasons:
+			return {
+				"ok": False,
+				"status": "restricted",
+				"reasons": [reason.to_dict() for reason in reasons],
+			}
+	return {
+		"ok": True,
+		"bot": new_bot,
+		"bot_token": bot_token,
+		"bot_username": actual_name,
+		"status": "ok",
+	}
+
+async def _set_bot_status(bot_token: str, bot_status: str) -> bool:
+	"""Find the bot assigned to this terminal, in priority order.
+
+	When ``include_environment`` is false, the environment is skipped so a
+	failed environment-selected bot can be replaced by a database successor.
+	"""
+	global database_stores
+
+	try:
+		if database_stores is None:
+			database_stores = await create_airport_stores(
+				backend=os.getenv("DATABASE_BACKEND", "sqlite"),
+				sqlite_path=user_expire_db_path,
+				database_url=os.getenv("DATABASE_URL", ""),
+			)
+		async with database_stores._database.transaction(write=True) as conn:
+			claimed = await conn.fetchrow("""
+				UPDATE managed_bots
+				SET bot_status = $1, updated_at = $2
+				WHERE bot_token = $3
+				RETURNING bot_id
+			""",  bot_status, int(app_now().timestamp()), bot_token)
+			if claimed:
+				print(
+					f"✅ [BOT_SUCCESSOR]",
+					flush=True,
+				)
+				return True
+	except Exception as exc:
+		print(f"⚠️ [BOT_TOKEN] 数据库查询/接任失败：{type(exc).__name__}。", flush=True)
+	return False
+
+'''
+从侯选人找到接任者机器人
+'''
+async def _find_bot_successor(bot_category, bot_group_id, user_client, excluded_tokens: set[str],) -> dict[str, Any] | None:
+	"""Find the bot assigned to this terminal, in priority order.
+
+	When ``include_environment`` is false, the environment is skipped so a
+	failed environment-selected bot can be replaced by a database successor.
+	"""
+	global database_stores
+	successor = None
+
+	try:
+		if database_stores is None:
+			database_stores = await create_airport_stores(
+				backend=os.getenv("DATABASE_BACKEND", "sqlite"),
+				sqlite_path=user_expire_db_path,
+				database_url=os.getenv("DATABASE_URL", ""),
+			)
+		async with database_stores._database.transaction(write=True) as conn:
+
+			free_rows = await conn.fetch("""
+				SELECT bot_id, bot_username, bot_token, bot_group_id
+				FROM managed_bots
+				WHERE bot_status = 'used'
+				AND bot_category = 'runway'
+				ORDER BY created_at ASC, bot_id ASC
+				LIMIT 10 OFFSET 12;
+			""")
+			if free_rows:
+				for free_row in free_rows:
+					name = str(free_row["bot_username"] or "").strip().lstrip("@")
+					token = str(free_row["bot_token"] or "").strip()
+					bot_id = free_row["bot_id"]
+					previous_group_id = free_row["bot_group_id"]
+
+
+					if not name or not token or token in excluded_tokens:
+						continue
+
+					try:
+						result = await _check_bot_avalible(token, name, user_client=user_client)
+					except Exception as exc:
+						print(f"[BOT_SUCCESSOR] @{name} 检查失败：{type(exc).__name__}，跳过候选者。", flush=True)
+						continue
+					if result and result.get('ok'):
+
+
+						# 只抢占仍保持原状态和原归属的记录。
+						claimed = await conn.fetchrow(
+								"""
+								UPDATE managed_bots
+								SET bot_category = $1,
+									bot_group_id = $2,
+									updated_at = $3
+								WHERE bot_id = $4
+								AND bot_status = 'used'
+								AND bot_category = 'runway'
+								AND bot_group_id = $5
+								AND bot_token = $6
+								RETURNING bot_id, bot_username, bot_token
+								""",
+								bot_category,
+								int(bot_group_id),
+								int(app_now().timestamp()),
+								bot_id,
+								previous_group_id,
+								token,
+							)
+
+						if claimed is None:
+							# 其他实例可能已经抢占，继续检查下一个候选者。
+							continue
+
+						if claimed:
+							successor = {
+								"bot": result["bot"],
+								"properties": {
+									"bot_id": free_row["bot_id"],
+									"bot_token": token,
+									"bot_username": name,
+									"source": "runway_successor",
+									"previous_group_id": bot_group_id,
+								},
+							}
+							break
+						break
+		if successor:
+			try:
+				await _telegram_call_with_retry(
+					"send bot candidate notification",
+					lambda: ControlPanel(SharedConfig.get_all()).send(
+						message_text=(
+							f"🔎 发现接任候选机器人 @{successor['properties']['bot_username']}\n"
+							f"类别：{bot_category}，航站：{bot_group_id}。已分配，等待后续验证和启用。"
+						),
+					),
+				)
+			except Exception as exc:
+				print(f"[BOT_SUCCESSOR] 候选者通知失败：{type(exc).__name__}", flush=True)
+			return successor
+	except Exception as exc:
+		print(f"⚠️ [BOT_TOKEN] 数据库查询/接任失败：{type(exc).__name__}。", flush=True)
+	return {}
+
+async def _do_check_bot_stauts(
+	userbot: Any,
+	*,
+	excluded_tokens: set[str] | None = None,
+	force_successor: bool = False,
+) -> dict[str, Any]:
+	"""Check the active bot and prepare a restart only for a valid successor."""
+	global BOT_NAME, BOT_TOKEN, BOT_RESTART_RESULT
+	excluded = set(excluded_tokens or ())
+	user_client = None
+
+	if userbot is not None:
+		user_client = getattr(userbot, "client", None)
+		if user_client is None or not user_client.is_connected():
+			return {"ok": False, "status": "userbot_unavailable"}
+		if not await user_client.is_user_authorized():
+			return {"ok": False, "status": "userbot_unauthorized"}
+
+	restart_required = False
+	for _ in range(10):
+		bot_profiles = await _get_bot_properties(excluded_tokens=excluded)
+		if bot_profiles:
+			token = bot_profiles["bot_token"]
+			excluded.add(token)
+
+
+			check_result = await _check_bot_avalible(
+				bot_token=bot_profiles.get("bot_token", "").strip(),
+				bot_username=bot_profiles.get("bot_username", "").strip().lstrip("@"),
+				user_client=user_client,
+			)
+			if check_result:
+				if check_result.get("ok"):
+				
+					return {"ok": True, "status": "bot_available", "restart_required": restart_required, "bot": check_result.get('bot'), "properties": bot_profiles}
+				else:
+					if check_result.get('status') in {"error", "not_bot", "deleted", "terms_restricted",  "not_found"}:
+						await _set_bot_status(bot_profiles.get("bot_token", "").strip(), "frozen")
+						await _find_bot_successor(bot_category="tower",bot_group_id=TERMINAL_ID,user_client=user_client,excluded_tokens=excluded,)
+						restart_required = True
+						await asyncio.sleep(5)
+						# 预期在下一轮 _get_bot_properties 会取得此新侯选人,并能回覆ok:True
+						continue
+					else:
+						return {"ok": False, "status": "bot_check_unknown", "reason": check_result.get("reason", check_result.get("status", "other"))}
+		else:
+			return {"ok": False, "status": "bot_profiles_not_found"}
+	return {
+		"ok": False,
+		"status": "attempt_limit_reached",
+		"restart_required": restart_required
+	}	
+
+async def _do_check_bot_stauts2(
+	userbot: Any,
+	*,
+	excluded_tokens: set[str] | None = None,
+	force_successor: bool = False,
+) -> dict[str, Any]:
+	excluded = set(excluded_tokens or ())
+	user_client = None
+
+	if userbot is not None:
+		user_client = getattr(userbot, "client", None)
+		if user_client is None or not user_client.is_connected():
+			return {"ok": False, "status": "userbot_unavailable"}
+		if not await user_client.is_user_authorized():
+			return {"ok": False, "status": "userbot_unauthorized"}
+
+	for _ in range(10):
+		properties = None
+
+		if not force_successor:
+			properties = await _get_bot_properties(
+				excluded_tokens=excluded,
+			)
+
+		if properties:
+			token = properties["bot_token"]
+			excluded.add(token)
+
+			result = await _check_bot_avalible(
+				bot_token=token,
+				bot_username=properties["bot_username"],
+				user_client=user_client,
+			)
+
+			if result.get("ok"):
+				return {
+					"ok": True,
+					"restart_required": False,
+					"bot": result["bot"],
+					"properties": properties,
+				}
+
+			if result.get("status") in {
+				"error", "not_bot", "deleted", "terms_restricted",
+			}:
+				await _set_bot_status(token, "frozen")
+				force_successor = True
+				continue
+
+			# 无法确认状态时，不冻结机器人。
+			return {
+				"ok": False,
+				"status": "bot_check_unknown",
+				"reason": result.get("reason", result.get("status")),
+			}
+
+		successor = await _find_bot_successor(
+			bot_category="tower",
+			bot_group_id=int(TERMINAL_ID) or 0,
+			user_client=user_client,
+			excluded_tokens=excluded,
+		)
+
+		if successor is None:
+			return {"ok": False, "status": "no_successor"}
+
+		return {
+			"ok": True,
+			"restart_required": True,
+			**successor,
+		}
+
+	return {"ok": False, "status": "attempt_limit_reached"}
+
 
 async def check_bot_status(client, username: str) -> dict[str, Any]:
 	"""Return a detailed Telegram status for one username using the userbot."""
@@ -2118,6 +2519,7 @@ async def check_bot_status(client, username: str) -> dict[str, Any]:
 				"reasons": [reason.to_dict() for reason in reasons],
 			}
 
+
 		return {"status": "unrestricted"}
 
 	except asyncio.CancelledError:
@@ -2133,107 +2535,47 @@ async def check_bot_status(client, username: str) -> dict[str, Any]:
 		return {"status": "unknown", "error": str(exc)}
 
 
-async def _check_active_tower_bot_statuses(userbot) -> None:
-	"""Check the current bot and request a polling restart when it is frozen."""
-	global BOT_NAME, BOT_TOKEN, BOT_RESTART_EVENT, BOT_RESTART_PROPERTIES
-	if database_stores is None:
-		return
 
-	userbot_client = getattr(userbot, "client", None)
-	if userbot_client is None or not userbot_client.is_connected():
-		print("[BOT_STATUS:2145] userbot is not connected; check skipped", flush=True)
-		return
-	if not await userbot_client.is_user_authorized():
-		print("[BOT_STATUS:2148] userbot is not authorized; check skipped", flush=True)
-		return
-	if not BOT_NAME or not BOT_TOKEN:
-		return
-
-	current_name = BOT_NAME
-	current_token = BOT_TOKEN
-	result = await check_bot_status(userbot_client, f"@{current_name}")
-	status = result.get("status", "unknown")
-	print(f"[BOT_STATUS:2157] @{current_name}: {status}", flush=True)
-	if status not in {"deleted", "terms_restricted", "restricted", "not_bot", "not_found"}:
-		return
-
-	table = "public.managed_bots" if database_stores.backend == "postgresql" else "managed_bots"
-	async with database_stores._database.transaction(write=True) as conn:
-		updated = await conn.fetchrow(
-			f"""
-			UPDATE {table}
-			SET bot_status = 'frozen', updated_at = $1
-			WHERE lower(ltrim(bot_username, '@')) = lower($2)
-			  AND bot_token = $3
-			  AND bot_category = 'tower'
-			  AND bot_status = 'used'
-			RETURNING bot_id
-			""",
-			int(app_now().timestamp()), current_name, current_token,
-		)
-	if updated is None:
-		print(f"[BOT_STATUS:2176] @{current_name} was not a used tower record", flush=True)
-
+async def _check_active_tower_bot_statuses(userbot, *, force_restart: bool = False) -> None:
+	global BOT_RESTART_RESULT	
 	try:
-		await _telegram_call_with_retry(
-			"send current bot freeze notification",
-			lambda: ControlPanel(SharedConfig.get_all()).send(
-				message_text=f"❗️ @{current_name} 已经被冻结（状态：{status}）",
-			),
-		)
-	except Exception as exc:
-		print(f"[BOT_STATUS:2187] freeze notification failed: {exc}", flush=True)
+		result = await _do_check_bot_stauts(userbot=userbot)
+		candidate_token = str((result or {}).get("properties", {}).get("bot_token", "") or "").strip()
+		if result and result.get("ok") and (
+			result.get("restart_required") or force_restart
+			or (candidate_token and candidate_token != BOT_TOKEN)
+		):
+			properties = result.get("properties")
+			new_bot = result.get("bot")
 
-	candidate_found = False
-	try:
-		for _ in range(10):
-			properties = await _get_bot_properties(include_environment=False)
-			candidate_name = str(properties.get("bot_name", "") or "").strip().lstrip("@")
-			candidate_token = str(properties.get("bot_token", "") or "").strip()
-			if (
-				candidate_name.lower() == current_name.strip().lstrip("@").lower()
-				and candidate_token == current_token
-			):
-				print(
-					f"[BOT_SUCCESSOR] @{candidate_name} 仍是被冻结的当前机器人，跳过接任。",
-					flush=True,
-				)
+			if not properties or new_bot is None:
+				print("[BOT_SUCCESSOR] 缺少接任者配置或 Bot 实例", flush=True)
 				return
 
-			candidate_status = await check_bot_status(
-				userbot_client, f"@{candidate_name}",
-			)
-			candidate_state = candidate_status.get("status", "unknown")
+			if BOT_RESTART_EVENT is None:
+				print("[BOT_SUCCESSOR] 重启事件尚未初始化", flush=True)
+				return
+
+			BOT_RESTART_RESULT = result
+			BOT_RESTART_EVENT.set()
+
+			name = properties.get("bot_username", "")
 			print(
-				f"[BOT_SUCCESSOR] @{candidate_name}: {candidate_state}",
+				f"[BOT_SUCCESSOR] 已确认接任者 @{name}，准备重启 polling。",
 				flush=True,
 			)
-			if candidate_state == "unrestricted":
-				candidate_found = True
-				break
-			if candidate_state in {"deleted", "terms_restricted", "restricted", "not_bot", "not_found"}:
-				await _freeze_invalid_bot_properties(properties)
-				continue
+		elif result and result.get("ok"):
+			print(f"🤖 Bot {BOT_NAME} is available and ready to use.", flush=True)
+		else:
 			print(
-				f"[BOT_SUCCESSOR] @{candidate_name} 状态无法确认，暂不接任。",
+				f"[BOT_STATUS] 未触发重启：{result.get('status', 'unknown') if result else 'unknown'}",
 				flush=True,
 			)
-			return
+
 	except Exception as exc:
-		print(f"[BOT_SUCCESSOR] 找不到有效接任者：{type(exc).__name__}", flush=True)
-		return
+		print(f"[BOT_STATUS] periodic check failed: {type(exc).__name__}", flush=True)
 
-	if not candidate_found:
-		print("[BOT_SUCCESSOR] 候选机器人均不可用，暂不重启 polling。", flush=True)
-		return
 
-	BOT_RESTART_PROPERTIES = properties
-	if BOT_RESTART_EVENT is not None:
-		BOT_RESTART_EVENT.set()
-	print(
-		f"[BOT_SUCCESSOR] 已选出 @{properties['bot_name']}，请求重启 polling。",
-		flush=True,
-	)
 
 
 async def _bot_status_worker(userbot) -> None:
@@ -3043,7 +3385,7 @@ async def _download_preview(
 		# 		return await _download_preview(cache_key,item)
 
 		# 	print(f"❌{file_id}")
-			
+
 		# 	result = await _send_preview_from_backup_bot(file_id, bot.id)
 		# 	print(f"{result}")
 		return cache_key, None
@@ -3478,9 +3820,9 @@ async def _forward_encoded_if_whitelisted(
 	except Exception as exc:
 		print(f"2392:{exec}")
 		return {"ok":False}
-		
 
-		
+
+
 	try:
 
 
@@ -3785,7 +4127,7 @@ async def _notify_duty_free_new_batch(
 			flush=True,
 		)
 
-	
+
 
 
 
@@ -4031,7 +4373,7 @@ async def _send_encoded_snapshot(
 	except Exception as exc:
 		print(f"[ENCODED_FORWARD] status keyboard update failed: {exc}", flush=True)
 
-	
+
 
 
 async def _submit_encoded(state_key: tuple[int, int] | None, state: dict[str, Any]) -> asyncio.Task:
@@ -4446,15 +4788,15 @@ async def _process_queued_media(
 		preview_info = _extract_preview_info(message, file_type, file_id)
 		preview_info["thumb_phash"] = ""
 		media_metadata = _extract_media_metadata(message, file_type)
-		
-		
+
+
 		item = {
 			"file_id": file_id,
 			"file_unique_id": file_unique_id,
 			"file_type": file_type,
 			"source_chat_id": int(message.chat.id),
 			"source_message_id": int(message.message_id),
-			"has_protected_content": bool(message.has_protected_content),			
+			"has_protected_content": bool(message.has_protected_content),
 			**preview_info,
 			**media_metadata,
 		}
@@ -5036,89 +5378,6 @@ async def cmd_userinfo(message: Message, command: CommandObject) -> None:
 	await message.reply("\n".join(lines))
 
 
-async def _get_bot_properties(*, include_environment: bool = True) -> dict[str, Any]:
-	"""Find the bot assigned to this terminal, in priority order.
-
-	When ``include_environment`` is false, the environment is skipped so a
-	failed environment-selected bot can be replaced by a database successor.
-	"""
-	global database_stores
-
-	env_token = os.getenv("BOT_TOKEN", "").strip()
-	env_name = os.getenv("BOT_NAME", "").strip().lstrip("@")
-	if include_environment and env_token and env_name:
-		return {"bot_token": env_token, "bot_name": env_name, "source": "environment"}
-
-	try:
-		terminal_id = int(TERMINAL_ID)
-	except (TypeError, ValueError):
-		terminal_id = 0
-
-	if terminal_id:
-		try:
-			if database_stores is None:
-				database_stores = await create_airport_stores(
-					backend=os.getenv("DATABASE_BACKEND", "sqlite"),
-					sqlite_path=user_expire_db_path,
-					database_url=os.getenv("DATABASE_URL", ""),
-				)
-			async with database_stores._database.transaction(write=True) as conn:
-				row = await conn.fetchrow("""
-					SELECT bot_id, bot_username, bot_token FROM managed_bots
-					WHERE bot_group_id = $1 AND bot_status = 'used' AND bot_category = 'tower'
-					ORDER BY created_at ASC, bot_id ASC
-					LIMIT 1
-				""", terminal_id)
-				if row:
-					name = str(row["bot_username"] or "").strip().lstrip("@")
-					token = str(row["bot_token"] or "").strip()
-					if name and token:
-						return {
-							"bot_id": row["bot_id"],
-							"bot_token": token,
-							"bot_name": name,
-							"source": "database",
-						}
-
-				free_row = await conn.fetchrow("""
-					SELECT bot_id, bot_username, bot_token FROM managed_bots
-					WHERE bot_status = 'free' AND bot_category = 'tower'
-					ORDER BY created_at ASC, bot_id ASC
-					LIMIT 1
-				""")
-				if free_row:
-					name = str(free_row["bot_username"] or "").strip().lstrip("@")
-					token = str(free_row["bot_token"] or "").strip()
-					if name and token:
-						claimed = await conn.fetchrow("""
-							UPDATE managed_bots
-							SET bot_status = 'used', bot_category = 'tower',
-								bot_group_id = $1, updated_at = $2
-							WHERE bot_id = $3 AND bot_status = 'free'
-							RETURNING bot_id
-						""", terminal_id, int(app_now().timestamp()), free_row["bot_id"])
-						if claimed:
-							print(
-								f"✅ [BOT_SUCCESSOR] @{name} 已接任 terminal_id={terminal_id}",
-								flush=True,
-							)
-							return {
-								"bot_id": free_row["bot_id"],
-								"bot_token": token,
-								"bot_name": name,
-								"source": "free_successor",
-							}
-		except Exception as exc:
-			print(f"⚠️ [BOT_TOKEN] 数据库查询/接任失败：{type(exc).__name__}。", flush=True)
-
-	shared_token = str(SharedConfig.get("my_bot_token", "") or "").strip()
-	shared_name = str(SharedConfig.get("my_bot_name", "") or "").strip().lstrip("@")
-	if shared_token and shared_name:
-		return {"bot_token": shared_token, "bot_name": shared_name, "source": "shared_config"}
-	if include_environment and env_token and env_name:
-		return {"bot_token": env_token, "bot_name": env_name, "source": "environment"}
-	raise RuntimeError("未找到完整机器人配置：请配置 BOT_TOKEN/BOT_NAME、managed_bots 或 SharedConfig")
-
 
 async def _initialize_database() -> None:
 	global database_stores, user_expire_cache, blacklist_store
@@ -5229,7 +5488,7 @@ async def cmd_unban(message: Message, command: CommandObject) -> None:
 	group_unban_error = await _unban_user(target_user_id)
 	if group_unban_error:
 		await message.reply(f"❌ 群组解除封禁失败：{group_unban_error}")
-		
+
 
 	await blacklist_store.unban(target_user_id)
 	await message.reply(
@@ -6037,13 +6296,15 @@ async def _send_daily_maintenance_notice(text: str) -> None:
 
 
 async def _run_scheduled_backup() -> bool:
+	cleanup_enabled = os.getenv("AUTO_INACTIVE_CLEANUP_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+	cleanup_status = "定时清理仍会执行。" if cleanup_enabled else "自动清理已关闭。"
 	if database_stores is None:
 		await _send_daily_maintenance_notice("⚠️ 数据库尚未初始化，自动备份已暂停。")
 		return False
 	postgres = database_stores.backend == "postgresql"
 	if postgres and str(os.getenv("POSTGRES_BACKUP_ENABLED", "false")).strip().lower() not in {"1", "true", "yes", "on"}:
 		await _send_daily_maintenance_notice(
-			"⚠️ PostgreSQL 自动备份尚未启用，不影响定时清理。"
+			f"⚠️ PostgreSQL 自动备份尚未启用。{cleanup_status}"
 			"请先完成备份恢复演练，再开启 POSTGRES_BACKUP_ENABLED。"
 		)
 		return False
@@ -6054,7 +6315,7 @@ async def _run_scheduled_backup() -> bool:
 	if not 0 < recipient_id < 2**63:
 		await _send_daily_maintenance_notice(
 			"⚠️ 请设置有效的 KEY_MAN_ID 以接收备份。"
-			"本次自动备份已取消，定时清理仍会执行。"
+			f"本次自动备份已取消。{cleanup_status}"
 		)
 		return False
 
@@ -6108,7 +6369,7 @@ async def _run_scheduled_backup() -> bool:
 				"❌ 每日自动备份失败\n"
 				f"原因：{detail}\n"
 				f"{local_status}\n"
-				"定时清理仍会执行。"
+				f"{cleanup_status}"
 			)
 			return False
 
@@ -6145,9 +6406,11 @@ async def _daily_maintenance_worker() -> None:
 		await asyncio.sleep(delay_seconds)
 
 		try:
+			cleanup_enabled = os.getenv("AUTO_INACTIVE_CLEANUP_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+			cleanup_description = "不活跃用户清理（不受备份结果影响）" if cleanup_enabled else "自动清理已关闭"
 			await _send_daily_maintenance_notice(
 				"🕓 每日维护任务开始\n"
-				"执行顺序：尝试数据库备份 → 不活跃用户清理（不受备份结果影响）"
+				f"执行顺序：尝试数据库备份 → {cleanup_description}"
 			)
 			try:
 				await _run_scheduled_backup()
@@ -6156,9 +6419,11 @@ async def _daily_maintenance_worker() -> None:
 			except Exception as exc:
 				print(f"[DAILY_MAINTENANCE] backup unexpected failure: {type(exc).__name__}", flush=True)
 				await _send_daily_maintenance_notice(
-					f"❌ 每日备份发生未预期错误：{type(exc).__name__}，定时清理仍会执行。"
+					f"❌ 每日备份发生未预期错误：{type(exc).__name__}。"
+					+ ("定时清理仍会执行。" if cleanup_enabled else "自动清理已关闭。")
 				)
-			await _execute_inactive_cleanup()
+			if cleanup_enabled:
+				await _execute_inactive_cleanup()
 		except asyncio.CancelledError:
 			raise
 		except Exception as exc:
@@ -6552,7 +6817,7 @@ async def _airport_registration_error() -> str | None:
 		return "❌ 暂时无法确认航站大厅人数，目前无法受理注册，请稍后再试。"
 
 	if member_count >= AIRPORT_REGISTRATION_MEMBER_LIMIT:
-		
+
 
 		message = (
 			"<blockquote>📢 航站广播</blockquote>\n"
@@ -6938,7 +7203,7 @@ async def cmd_start(message: Message, command: CommandObject) -> None:
 			return
 
 		else:
-			
+
 
 			try:
 				preview_settings = await _get_batch_preview_message_settings(args)
@@ -7686,7 +7951,7 @@ async def on_airport_member_updated(update: ChatMemberUpdated) -> None:
 	expires_at = int(app_now().timestamp()) + 24 * 60 * 60
 	reason = f"主动离开{chat_name}，系统自动加入黑名单一天"
 	PENDING_AIRPORT_JOIN_INVITES.pop(target_user_id, None)
-	
+
 	# try:
 	# 	_, group_ban_error = await _ban_user(
 	# 		user_id=target_user_id,
@@ -8940,7 +9205,7 @@ async def on_takeoff(callback: CallbackQuery) -> None:
 
 	parse_text = _extract_takeoff_code(callback.message)
 	if not parse_text:
-		
+
 		await callback.answer("消息中找不到有效的取件码链接", show_alert=True)
 		return
 
@@ -9562,13 +9827,13 @@ async def on_encode_controls(callback: CallbackQuery) -> None:
 
 			is_admin = callback.from_user.id in ADMIN_USER_IDS
 
-			
-				
+
+
 			if len(selected_tags) < 3 and not is_admin:
 				state["send_confirm_pending"] = False
 				pending_reason_text += "\n❌ 必须选择至少三个标签。"
 
-			
+
 
 			if pending_reason_text:
 				state["send_confirm_pending"] = False
@@ -9577,7 +9842,7 @@ async def on_encode_controls(callback: CallbackQuery) -> None:
 					show_alert=True,
 				)
 				return
-				
+
 
 			if not bool(state.get("send_confirm_pending", False)):
 				state["send_confirm_pending"] = True
@@ -9680,7 +9945,7 @@ async def _select_tower_bot_token(user_id: int) -> tuple[str, str]:
 				WHERE bot_category = 'vip_runway' AND bot_status = 'used'
 				ORDER BY created_at ASC, bot_id ASC LIMIT 1
 			""")
-			
+
 		elif group_id in (26, 36):
 			selected_bot = await conn.fetchrow("""
 				SELECT bot_token, bot_username FROM managed_bots
@@ -9762,12 +10027,12 @@ async def extract_encode(
 		if not user_bot_token:
 			if marked_flash_key:
 				USED_FLASH_NONCES.pop(marked_flash_key, None)
-			
+
 			return {"ok": False, "reason": "no_available_tower"}
 
 		delivery_data["_request_id"] = secrets.token_urlsafe(18)
 		delivery_data["_deadline"] = 253402214400 if is_admin else int(valid_until_dt.timestamp())
-		
+
 
 		sent_media_messages, skipped_items, sendingbot_username = await _send_all_media(
 			message,
@@ -9807,7 +10072,7 @@ async def extract_encode(
 					)
 				except Exception as exc:
 					print(f"[TAKEOFF] bot ban notification failed: {exc}", flush=True)
-						
+
 
 				return {"ok": False, "reason": "no_available_tower"}
 			elif any(error.lower() in exec_lower for error in ["user_is_blocked","Forbidden: bot was blocked by the user"]):
@@ -9959,14 +10224,14 @@ async def on_text(message: Message) -> None:
 		if len(text) < 15:
 			return
 
-		
+
 
 
 		try:
 			print(f"[ENCODED_TEXT] text={text}", flush=True)
 
 
-			# 如果文字信息(entity)包含 url ,且 url 是以 https://b.oy/ 开头，把去除开头的 url 作为 parse_text 
+			# 如果文字信息(entity)包含 url ,且 url 是以 https://b.oy/ 开头，把去除开头的 url 作为 parse_text
 
 
 
@@ -10007,7 +10272,7 @@ async def say_hello_to_x_man(_bot_name):
 			await switchbot.send_message(X_MAN_BOT_ID, f"|_kick_|@{_bot_name}")
 			if X_MAN_BOT_ID2 !=0:
 				await switchbot.send_message(X_MAN_BOT_ID2, f"|_kick_|@{_bot_name}")
-			
+
 			print("✅ Sent hello to X-Man bot", flush=True)
 		except Exception as exc:
 			print(f"❌ Failed to send hello to X-Man bot: {exc}", flush=True)
@@ -10019,7 +10284,7 @@ async def say_hello_to_x_man(_bot_name):
 
 async def reload_config():
 
-	# 从 table shared_invite_link 取得 key = peach	
+	# 从 table shared_invite_link 取得 key = peach
 	record = await shared_invite_link_store.get("peach")
 
 
@@ -10074,7 +10339,7 @@ async def _update_lobby_description() -> None:
 			lambda: bot.set_chat_description(
 				chat_id=AIRPORT_LOBBY_GROUP_ID,
 				description=description,
-				
+
 			),
 		)
 	except Exception as exc:
@@ -10252,38 +10517,20 @@ class InvalidBotCandidateError(RuntimeError):
 	"""The candidate token is definitely not usable for this bot identity."""
 
 
-async def _activate_bot_properties(properties: dict[str, Any]) -> None:
-	"""Create and configure the active Bot instance for startup or takeover."""
+async def _activate_bot_properties(
+	properties: dict[str, Any],
+	new_bot: Bot,
+) -> None:
 	global BOT_NAME, BOT_TOKEN, bot
 
 	token = str(properties.get("bot_token", "") or "").strip()
-	configured_name = str(properties.get("bot_name", "") or "").strip().lstrip("@")
-	if not token or not configured_name:
-		raise RuntimeError("接任机器人缺少 BOT_TOKEN 或 BOT_NAME")
+	name = str(properties.get("bot_username", "") or "").strip().lstrip("@")
 
-	new_bot = Bot(
-		token=token,
-		session=telegram_session,
-		default=DefaultBotProperties(link_preview_is_disabled=True),
-	)
-	try:
-		me = await _telegram_call_with_retry("new bot get_me", new_bot.get_me)
-	except (TelegramUnauthorizedError, TelegramForbiddenError, TelegramNotFound) as exc:
-		raise InvalidBotCandidateError("Bot token is unauthorized or unavailable") from exc
-	actual_name = str(getattr(me, "username", "") or "").strip().lstrip("@")
-	if not actual_name or actual_name.lower() != configured_name.lower():
-		raise InvalidBotCandidateError(
-			f"机器人身份不匹配：配置为 @{configured_name}，实际为 @{actual_name or 'unknown'}"
-		)
+	if not token or not name:
+		raise RuntimeError("机器人缺少 token 或用户名")
 
-	BOT_TOKEN = token
-	BOT_NAME = actual_name
-	bot = new_bot
-	database_admin_commands.bot = new_bot
-	if user_manager is not None:
-		user_manager.bot = new_bot
-
-	await _configure_terminal_channel(BOT_NAME)
+	# 执行原有的航站配置和命令设置。
+	await _configure_terminal_channel(name, new_bot)
 	await new_bot.set_my_commands(
 		[
 			BotCommand(command="me", description="查询飞行通行证"),
@@ -10293,6 +10540,14 @@ async def _activate_bot_properties(properties: dict[str, Any]) -> None:
 		],
 		scope=BotCommandScopeAllPrivateChats(),
 	)
+
+	# 配置成功后再切换全局引用。
+	BOT_TOKEN = token
+	BOT_NAME = name
+	bot = new_bot
+	database_admin_commands.bot = new_bot
+	if user_manager is not None:
+		user_manager.bot = new_bot
 
 
 async def _freeze_invalid_bot_properties(properties: dict[str, Any]) -> None:
@@ -10317,23 +10572,7 @@ async def _freeze_invalid_bot_properties(properties: dict[str, Any]) -> None:
 		)
 
 
-async def _release_bot_candidate(properties: dict[str, Any]) -> None:
-	"""Return a claimed free candidate when activation fails temporarily."""
-	if database_stores is None or properties.get("source") != "free_successor":
-		return
-	bot_id = properties.get("bot_id")
-	if bot_id is None:
-		return
-	table = "public.managed_bots" if database_stores.backend == "postgresql" else "managed_bots"
-	async with database_stores._database.transaction(write=True) as conn:
-		await conn.execute(
-			f"""
-			UPDATE {table}
-			SET bot_status = 'free', bot_group_id = 0, updated_at = $1
-			WHERE bot_id = $2 AND bot_status = 'used'
-			""",
-			int(app_now().timestamp()), bot_id,
-		)
+
 
 
 async def _activate_bot_with_fallback(properties: dict[str, Any]) -> dict[str, Any]:
@@ -10349,7 +10588,7 @@ async def _activate_bot_with_fallback(properties: dict[str, Any]) -> dict[str, A
 			raise RuntimeError("机器人候选重复，无法找到可用接任者")
 		attempted.add(identity)
 		try:
-			await _activate_bot_properties(current)
+			await _activate_bot_properties(current, bot)
 			return current
 		except InvalidBotCandidateError as exc:
 			print(
@@ -10365,32 +10604,23 @@ async def _activate_bot_with_fallback(properties: dict[str, Any]) -> dict[str, A
 				f"⚠️ [BOT_SUCCESSOR] @{identity[0] or 'unknown'} 暂时无法启用：{type(exc).__name__}",
 				flush=True,
 			)
-			await _release_bot_candidate(current)
+			
 			raise
 
 
-async def _restart_polling_with_properties(properties: dict[str, Any]) -> None:
-	"""Stop the old polling loop and activate a validated successor Bot."""
-	active_properties = await _activate_bot_with_fallback(properties)
-	try:
-		await _check_bot_group_admin_permissions()
-		await _update_lobby_description()
-		await say_hello_to_x_man(BOT_NAME)
-	except Exception:
-		await _release_bot_candidate(active_properties)
-		raise
-	try:
-		await _telegram_call_with_retry(
-			"send bot successor notification",
-			lambda: ControlPanel(SharedConfig.get_all()).send(
-				message_text=f"✅ @{BOT_NAME} 已接任并重新启用",
-			),
-		)
-	except Exception as exc:
-		print(f"[BOT_SUCCESSOR] 中控台通知失败：{exc}", flush=True)
+async def _restart_polling_with_properties(
+	properties: dict[str, Any],
+	new_bot: Bot,
+) -> None:
+	result = await do_setup_tower(new_bot)
+	await _activate_bot_properties(properties, new_bot)
+
+	await _check_bot_group_admin_permissions()
+	await _update_lobby_description()
+	await say_hello_to_x_man(BOT_NAME)
 
 async def main() -> None:
-	global BOT_NAME, bot, BOT_TOKEN, BOT_RESTART_EVENT, BOT_RESTART_PROPERTIES
+	global BOT_NAME, bot, BOT_TOKEN, BOT_RESTART_EVENT, BOT_RESTART_RESULT
 	global active_userbot
 	global userbot_stock_forward_queue
 	workers: list[asyncio.Task] = []
@@ -10402,28 +10632,46 @@ async def main() -> None:
 	database_keepalive_task = None
 	polling_task = None
 	restart_wait_task = None
+	successor_notice_task = None
+	successor_pending = False
+	polling_ready = None
+
+	async def observe_polling_request(make_request, request_bot, method):
+		response = await make_request(request_bot, method)
+		if isinstance(method, GetUpdates) and request_bot is bot and polling_ready is not None:
+			polling_ready.set()
+		return response
+
+	async def notify_after_polling_ready(ready, task, name):
+		ready_task = asyncio.create_task(ready.wait())
+		try:
+			done, _ = await asyncio.wait({ready_task, task}, return_when=asyncio.FIRST_COMPLETED)
+			if ready_task not in done or task.done() or BOT_RESTART_EVENT.is_set():
+				return
+			try:
+				await _telegram_call_with_retry(
+					"send bot successor notification",
+					lambda: ControlPanel(SharedConfig.get_all()).send(
+						message_text=f"✅ @{name} 已接任并重新启用",
+					),
+				)
+			except Exception as exc:
+				print(f"[BOT_SUCCESSOR] 中控台通知失败：{exc}", flush=True)
+		finally:
+			ready_task.cancel()
+			await asyncio.gather(ready_task, return_exceptions=True)
+
+	telegram_session.middleware.register(observe_polling_request)
 	cache_cleanup_task = asyncio.create_task(SEND_BOT_CACHE.cleanup_worker())
 	BOT_RESTART_EVENT = asyncio.Event()
-	BOT_RESTART_PROPERTIES = None
+	
+	BOT_RESTART_RESULT = None
 
 	health_runner: web.AppRunner | None = None
 	try:
 		health_runner, bind_address = await _start_health_server()
 		print(f"HTTP 健康检查服务已启动：{bind_address}", flush=True)
-		try:
-			bot_properties = await _get_bot_properties()
-			await _activate_bot_with_fallback(bot_properties)
-			print(f"🤖 Bot started as @{BOT_NAME}", flush=True)
-		except Exception as exc:
-			print(f"❌ Failed to initialize bot name or airport chat configuration: {exc}", flush=True)
-			return
 
-		await _initialize_database()
-		if database_stores.backend == "postgresql":
-			database_keepalive_task = asyncio.create_task(
-				database_keepalive_worker(database_stores),
-				name="database_keepalive",
-			)
 
 		# 如果人型机器人有使用
 		if os.getenv("USERBOT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}:
@@ -10432,6 +10680,61 @@ async def main() -> None:
 			userbot = TelethonUserbot.from_env(_on_userbot_message)
 			active_userbot = userbot
 
+			userbot_ready = asyncio.Event()
+			main_ready = asyncio.Event()
+
+			async def on_userbot_ready() -> None:
+				userbot_ready.set()
+				await main_ready.wait()
+				await _prepare_airport_groups()
+				try:
+					await userbot.client.send_message(f"@{BOT_NAME}", "/start")
+				except Exception as exc:
+					print(f"[USERBOT] 启动通知失败: {exc}", flush=True)
+
+			async def run_userbot() -> None:
+				await userbot.run_until_shutdown(
+					notify_bot=None, on_ready=on_userbot_ready,
+					on_disconnect=storyboard_integration.stop,
+				)
+
+			userbot_task = asyncio.create_task(run_userbot(), name="telethon_userbot")
+			def report_userbot_result(task):
+				if not task.cancelled() and task.exception() is not None:
+					print(f"[USERBOT_ERROR] {task.exception()}", flush=True)
+			userbot_task.add_done_callback(report_userbot_result)
+			ready_task = asyncio.create_task(userbot_ready.wait())
+			try:
+				done, _ = await asyncio.wait(
+					{ready_task, userbot_task}, timeout=60,
+					return_when=asyncio.FIRST_COMPLETED,
+				)
+				if userbot_task in done:
+					await userbot_task
+					raise RuntimeError("Userbot 在登录完成前停止")
+				if ready_task not in done:
+					raise RuntimeError("等待 Userbot 登录超时")
+			finally:
+				ready_task.cancel()
+				await asyncio.gather(ready_task, return_exceptions=True)
+			if not userbot.client.is_connected():
+				raise RuntimeError("Userbot 登录后已断开")
+			print("✅ Userbot 已连接并登录", flush=True)
+
+		result = await _do_check_bot_stauts(userbot=active_userbot)
+		if not result.get("ok") or not result.get("bot") or not result.get("properties"):
+			raise RuntimeError(f"主机器人检查失败：{result.get('status', 'unknown')}")
+		await _activate_bot_properties(result["properties"], result["bot"])
+		print(f"🤖 Bot started as @{BOT_NAME}", flush=True)
+
+		await _initialize_database()
+		if database_stores.backend == "postgresql":
+			database_keepalive_task = asyncio.create_task(
+				database_keepalive_worker(database_stores),
+				name="database_keepalive",
+			)
+
+		if userbot_task is not None:
 			stock_destination = await _get_stock_forward_destination()
 			if stock_destination:
 				userbot_stock_forward_queue = PrivateMediaForwardQueue(
@@ -10440,25 +10743,10 @@ async def main() -> None:
 				userbot_stock_forward_task = asyncio.create_task(
 					userbot_stock_forward_queue.run(), name="userbot_stock_forward",
 				)
-
-			async def run_userbot() -> None:
-				try:
-					await userbot.run_until_shutdown(
-						notify_bot=f"@{BOT_NAME}", on_ready=_prepare_airport_groups,
-						on_disconnect=storyboard_integration.stop,
-					)
-				except Exception:
-					if userbot.account_user_id is None:
-						await _prepare_airport_groups()
-					raise
-
-			userbot_task = asyncio.create_task(run_userbot(), name="telethon_userbot")
-			def report_userbot_result(task):
-				if not task.cancelled() and task.exception() is not None:
-					print(f"[USERBOT_ERROR] {task.exception()}", flush=True)
-			userbot_task.add_done_callback(report_userbot_result)
 			userbot_backup_task = asyncio.create_task(_userbot_backup_worker(userbot), name="userbot_backup")
 			bot_status_task = asyncio.create_task(_bot_status_worker(userbot), name="bot_status_check")
+			main_ready.set()
+
 
 		await say_hello_to_x_man(BOT_NAME)
 
@@ -10469,7 +10757,7 @@ async def main() -> None:
 		workers = [asyncio.create_task(_media_worker(index)) for index in range(MEDIA_WORKER_COUNT)]
 		forward_worker = asyncio.create_task(_media_forward_worker())
 		maintenance_worker = asyncio.create_task(_daily_maintenance_worker())
-		
+
 		hot_worker = asyncio.create_task(_daily_hot_worker())
 
 
@@ -10477,7 +10765,7 @@ async def main() -> None:
 		video_bot_enabled = str(
 			os.getenv("VIDEO_BOT_ENABLED", "false") or "false"
 		).strip().lower() in {"1", "true", "yes", "on"}
-		
+
 		if video_bot_enabled:
 			from video_bot import start_video_bot
 
@@ -10526,7 +10814,14 @@ async def main() -> None:
 
 		await reload_config()
 		while True:
+			polling_ready = asyncio.Event() if successor_pending else None
 			polling_task = asyncio.create_task(dp.start_polling(bot), name="main_polling")
+			if polling_ready is not None:
+				successor_notice_task = asyncio.create_task(
+					notify_after_polling_ready(polling_ready, polling_task, BOT_NAME),
+					name="bot_successor_notice",
+				)
+				successor_pending = False
 			restart_wait_task = asyncio.create_task(
 				BOT_RESTART_EVENT.wait(), name="bot_restart_wait",
 			)
@@ -10547,31 +10842,52 @@ async def main() -> None:
 			previous_bot = bot
 			previous_bot_name = BOT_NAME
 			previous_bot_token = BOT_TOKEN
-			await dp.stop_polling()
+
+			if polling_task not in done:
+				await dp.stop_polling()
+
 			await polling_task
+			if successor_notice_task is not None:
+				successor_notice_task.cancel()
+				await asyncio.gather(successor_notice_task, return_exceptions=True)
+				successor_notice_task = None
 			restart_wait_task.cancel()
 			await asyncio.gather(restart_wait_task, return_exceptions=True)
-			properties = BOT_RESTART_PROPERTIES
-			BOT_RESTART_PROPERTIES = None
+
+			restart_result = BOT_RESTART_RESULT
+			BOT_RESTART_RESULT = None
 			BOT_RESTART_EVENT.clear()
-			if not properties:
-				raise RuntimeError("收到 Bot 重启请求，但没有接任者配置")
-			try:
-				await _restart_polling_with_properties(properties)
-			except Exception as exc:
-				# Keep the service alive if takeover setup fails for a transient
-				# reason. The old polling Bot is still reusable after stop_polling.
-				print(
-					f"[BOT_SUCCESSOR] 接任失败，恢复旧 Bot：{type(exc).__name__}",
-					flush=True,
-				)
-				bot = previous_bot
-				BOT_NAME = previous_bot_name
-				BOT_TOKEN = previous_bot_token
-				database_admin_commands.bot = previous_bot
-				if user_manager is not None:
-					user_manager.bot = previous_bot
+
+			while True:
+				properties = (restart_result or {}).get("properties")
+				new_bot = (restart_result or {}).get("bot")
+				if properties and new_bot is not None:
+					try:
+						await _restart_polling_with_properties(properties, new_bot)
+						successor_pending = True
+						break
+					except Exception as exc:
+						print(f"[BOT_SUCCESSOR] 接任失败：{exc}", flush=True)
+						await asyncio.sleep(5)
+				else:
+					print("[BOT_SUCCESSOR] 接任结果不完整，提前再次检查。", flush=True)
+
+				await _check_active_tower_bot_statuses(userbot=active_userbot, force_restart=True)
+				if not BOT_RESTART_EVENT.is_set():
+					print("[BOT_SUCCESSOR] 检查未就绪，暂停 polling 并等待重试。", flush=True)
+					try:
+						await asyncio.wait_for(BOT_RESTART_EVENT.wait(), timeout=60)
+					except asyncio.TimeoutError:
+						pass
+				restart_result = BOT_RESTART_RESULT
+				BOT_RESTART_RESULT = None
+				BOT_RESTART_EVENT.clear()
+
+				
+
+
 	finally:
+		telegram_session.middleware.unregister(observe_polling_request)
 		# Drain storyboard handlers/FFmpeg while the existing Userbot is connected.
 		await storyboard_integration.stop()
 		tasks = [*workers, *ENCODED_SEND_TASKS, *PENDING_THUMBNAIL_TASKS.values(), *(
@@ -10581,7 +10897,7 @@ async def main() -> None:
 				userbot_stock_forward_task,
 				bot_status_task,
 				database_keepalive_task, cache_cleanup_task,
-				polling_task, restart_wait_task,
+				polling_task, restart_wait_task, successor_notice_task,
 			) if task is not None
 		)]
 		for task in tasks:
@@ -10604,4 +10920,4 @@ async def main() -> None:
 
 if __name__ == "__main__":
 	asyncio.run(main())
-	
+

@@ -565,6 +565,20 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 await self.ns['_daily_maintenance_worker']()
         self.ns['_execute_inactive_cleanup'].assert_not_awaited()
 
+    async def test_daily_cleanup_can_be_disabled_without_disabling_backup(self):
+        self.ns.update(_send_daily_maintenance_notice=AsyncMock(),
+                       _run_scheduled_backup=AsyncMock(return_value=True),
+                       _execute_inactive_cleanup=AsyncMock(), DAILY_MAINTENANCE_HOUR=4,
+                       DAILY_MAINTENANCE_MINUTE=0, TERMINAL_ID=0, timedelta=timedelta)
+        load_functions({'_daily_maintenance_worker', '_next_daily_maintenance_time'}, self.ns)
+        with patch.dict(os.environ, {'AUTO_INACTIVE_CLEANUP_ENABLED': 'false'}):
+            with patch('asyncio.sleep', new=AsyncMock(side_effect=[None, asyncio.CancelledError()])):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.ns['_daily_maintenance_worker']()
+        self.ns['_run_scheduled_backup'].assert_awaited_once()
+        self.ns['_execute_inactive_cleanup'].assert_not_awaited()
+        self.assertIn('自动清理已关闭', self.ns['_send_daily_maintenance_notice'].await_args.args[0])
+
     async def prepare_takeoff(self, *, quantity=2):
         await self.stores.users.update(1, NOW + 36000, group_message_timestamp=NOW)
         callback = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=-100), message_id=10),

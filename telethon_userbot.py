@@ -304,7 +304,7 @@ class TelethonUserbot:
                 self._upload_peer = None
                 await self.client.disconnect()
 
-    async def run_until_shutdown(self, notify_bot: str, *,
+    async def run_until_shutdown(self, notify_bot: str | None, *,
                                  on_ready: Callable[[], Awaitable[None]] | None = None,
                                  on_disconnect: Callable[[], Awaitable[None]] | None = None) -> None:
         while True:

@@ -2091,8 +2091,53 @@ async def _userbot_backup_worker(userbot):
 		tasks.create_task(_userbot_backup_upload_worker(userbot), name="userbot_backup_upload")
 
 
-async def check_bot_status(userbot) -> None:
-	"""Check active tower bots through the userbot and freeze unavailable bots."""
+async def check_bot_status(client, username: str) -> dict[str, Any]:
+	"""Return a detailed Telegram status for one username using the userbot."""
+	try:
+		bot = await asyncio.wait_for(client.get_entity(username), timeout=10)
+
+		from telethon import types
+		if not isinstance(bot, types.User) or not bot.bot:
+			return {"status": "not_bot"}
+
+		if bot.deleted:
+			return {"status": "deleted"}
+
+		reasons = getattr(bot, "restriction_reason", None) or []
+		for reason in reasons:
+			reason_code = str(getattr(reason, "reason", "") or "").lower()
+			reason_text = str(getattr(reason, "text", "") or "")
+			if reason_code == "terms" or "violated telegram's terms of service" in reason_text.lower().replace("’", "'"):
+				return {
+					"status": "terms_restricted",
+					"platform": getattr(reason, "platform", ""),
+					"reason": getattr(reason, "reason", ""),
+					"text": reason_text,
+				}
+
+		if getattr(bot, "restricted", False) or reasons:
+			return {
+				"status": "restricted",
+				"reasons": [reason.to_dict() for reason in reasons],
+			}
+
+		return {"status": "unrestricted"}
+
+	except asyncio.CancelledError:
+		raise
+	except Exception as exc:
+		from telethon import errors
+		if isinstance(exc, (errors.UsernameNotOccupiedError, errors.UsernameInvalidError, ValueError)):
+			return {"status": "not_found"}
+		if isinstance(exc, errors.FloodWaitError):
+			return {"status": "flood_wait", "seconds": exc.seconds}
+		if isinstance(exc, (errors.RPCError, OSError, asyncio.TimeoutError)):
+			return {"status": "unknown", "error": str(exc)}
+		return {"status": "unknown", "error": str(exc)}
+
+
+async def _check_active_tower_bot_statuses(userbot) -> None:
+	"""Check active tower bots and freeze terminal/unavailable statuses."""
 	if database_stores is None:
 		return
 
@@ -2105,33 +2150,17 @@ async def check_bot_status(userbot) -> None:
 		return
 
 	usernames = await database_stores.list_active_tower_usernames()
-	if not usernames:
-		return
-
 	table = "public.managed_bots" if database_stores.backend == "postgresql" else "managed_bots"
+	freeze_statuses = {"deleted", "terms_restricted", "restricted", "not_bot", "not_found"}
+
 	for raw_username in usernames:
 		username = str(raw_username or "").strip().lstrip("@")
 		if not username:
 			continue
-		try:
-			entity = await asyncio.wait_for(
-				userbot_client.get_entity(f"@{username}"),
-				timeout=10,
-			)
-		except asyncio.CancelledError:
-			raise
-		except Exception as exc:
-			# A lookup/network failure is inconclusive; do not freeze the bot.
-			print(
-				f"[BOT_STATUS] unable to check @{username}: {type(exc).__name__}",
-				flush=True,
-			)
-			continue
-
-		if not (
-			getattr(entity, "deleted", False)
-			or getattr(entity, "restricted", False)
-		):
+		result = await check_bot_status(userbot_client, f"@{username}")
+		status = result.get("status", "unknown")
+		print(f"[BOT_STATUS] @{username}: {status}", flush=True)
+		if status not in freeze_statuses:
 			continue
 
 		now = int(app_now().timestamp())
@@ -2147,30 +2176,28 @@ async def check_bot_status(userbot) -> None:
 				""",
 				now, username,
 			)
-		if updated is not None:
+		if updated is None:
+			continue
+
+		try:
+			await _telegram_call_with_retry(
+				"send tower bot freeze notification",
+				lambda: ControlPanel(SharedConfig.get_all()).send(
+					message_text=f"❗️ @{username} 已经被冻结（状态：{status}）",
+				),
+			)
+		except Exception as exc:
 			print(
-				f"[BOT_STATUS] @{username} is deleted/restricted; marked frozen",
+				f"[BOT_STATUS] freeze notification failed for @{username}: {exc}",
 				flush=True,
 			)
-			try:
-				await _telegram_call_with_retry(
-					"send tower bot freeze notification",
-					lambda: ControlPanel(SharedConfig.get_all()).send(
-						message_text=f"❗️ @{username} 已经被冻结",
-					),
-				)
-			except Exception as exc:
-				print(
-					f"[BOT_STATUS] freeze notification failed for @{username}: {exc}",
-					flush=True,
-				)
 
 
 async def _bot_status_worker(userbot) -> None:
 	while True:
 		await asyncio.sleep(BOT_STATUS_CHECK_INTERVAL_SECONDS)
 		try:
-			await check_bot_status(userbot)
+			await _check_active_tower_bot_statuses(userbot)
 		except asyncio.CancelledError:
 			raise
 		except Exception as exc:

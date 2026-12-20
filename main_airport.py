@@ -5834,6 +5834,7 @@ async def cmd_sync_group_members(message: Message) -> None:
 			"新增记录的 expire_timestamp 与 update_timestamp 已设为当前时间；"
 			"既有记录保留 expire_timestamp，仅刷新 update_timestamp。"
 		)
+ 
 
 
 async def _ensure_userbot_in_lobby(userbot) -> bool:

@@ -2184,10 +2184,47 @@ async def _check_active_tower_bot_statuses(userbot) -> None:
 	except Exception as exc:
 		print(f"[BOT_STATUS:2187] freeze notification failed: {exc}", flush=True)
 
+	candidate_found = False
 	try:
-		properties = await _get_bot_properties(include_environment=False)
+		for _ in range(10):
+			properties = await _get_bot_properties(include_environment=False)
+			candidate_name = str(properties.get("bot_name", "") or "").strip().lstrip("@")
+			candidate_token = str(properties.get("bot_token", "") or "").strip()
+			if (
+				candidate_name.lower() == current_name.strip().lstrip("@").lower()
+				and candidate_token == current_token
+			):
+				print(
+					f"[BOT_SUCCESSOR] @{candidate_name} 仍是被冻结的当前机器人，跳过接任。",
+					flush=True,
+				)
+				return
+
+			candidate_status = await check_bot_status(
+				userbot_client, f"@{candidate_name}",
+			)
+			candidate_state = candidate_status.get("status", "unknown")
+			print(
+				f"[BOT_SUCCESSOR] @{candidate_name}: {candidate_state}",
+				flush=True,
+			)
+			if candidate_state == "unrestricted":
+				candidate_found = True
+				break
+			if candidate_state in {"deleted", "terms_restricted", "restricted", "not_bot", "not_found"}:
+				await _freeze_invalid_bot_properties(properties)
+				continue
+			print(
+				f"[BOT_SUCCESSOR] @{candidate_name} 状态无法确认，暂不接任。",
+				flush=True,
+			)
+			return
 	except Exception as exc:
-		print(f"[BOT_SUCCESSOR] 找不到接任者：{type(exc).__name__}", flush=True)
+		print(f"[BOT_SUCCESSOR] 找不到有效接任者：{type(exc).__name__}", flush=True)
+		return
+
+	if not candidate_found:
+		print("[BOT_SUCCESSOR] 候选机器人均不可用，暂不重启 polling。", flush=True)
 		return
 
 	BOT_RESTART_PROPERTIES = properties

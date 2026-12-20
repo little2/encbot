@@ -10336,6 +10336,15 @@ async def _restart_polling_with_properties(properties: dict[str, Any]) -> None:
 	await _check_bot_group_admin_permissions()
 	await _update_lobby_description()
 	await say_hello_to_x_man(BOT_NAME)
+	try:
+		await _telegram_call_with_retry(
+			"send bot successor notification",
+			lambda: ControlPanel(SharedConfig.get_all()).send(
+				message_text=f"✅ @{BOT_NAME} 已接任并重新启用",
+			),
+		)
+	except Exception as exc:
+		print(f"[BOT_SUCCESSOR] 中控台通知失败：{exc}", flush=True)
 
 async def main() -> None:
 	global BOT_NAME, bot, BOT_TOKEN, BOT_RESTART_EVENT, BOT_RESTART_PROPERTIES

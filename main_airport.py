@@ -503,6 +503,7 @@ STOCK_BOT_SETTINGS_CACHE_EXPIRES_AT = 0.0
 STOCK_BOT_SETTINGS_CACHE_LOCK = asyncio.Lock()
 MEDIA_WORKER_COUNT = 3
 MEDIA_FORWARD_INTERVAL_SECONDS = 2.0
+BOT_STATUS_CHECK_INTERVAL_SECONDS = 5 * 60
 MEDIA_FORWARD_MAX_ATTEMPTS = 3
 MAX_BATCH_MEDIA = 10
 MAX_USER_PENDING = 15
@@ -2088,6 +2089,92 @@ async def _userbot_backup_worker(userbot):
 	async with asyncio.TaskGroup() as tasks:
 		tasks.create_task(_userbot_delivery_worker(userbot), name="userbot_delivery")
 		tasks.create_task(_userbot_backup_upload_worker(userbot), name="userbot_backup_upload")
+
+
+async def check_bot_status(userbot) -> None:
+	"""Check active tower bots through the userbot and freeze unavailable bots."""
+	if database_stores is None:
+		return
+
+	userbot_client = getattr(userbot, "client", None)
+	if userbot_client is None or not userbot_client.is_connected():
+		print("[BOT_STATUS] userbot is not connected; check skipped", flush=True)
+		return
+	if not await userbot_client.is_user_authorized():
+		print("[BOT_STATUS] userbot is not authorized; check skipped", flush=True)
+		return
+
+	usernames = await database_stores.list_active_tower_usernames()
+	if not usernames:
+		return
+
+	table = "public.managed_bots" if database_stores.backend == "postgresql" else "managed_bots"
+	for raw_username in usernames:
+		username = str(raw_username or "").strip().lstrip("@")
+		if not username:
+			continue
+		try:
+			entity = await asyncio.wait_for(
+				userbot_client.get_entity(f"@{username}"),
+				timeout=10,
+			)
+		except asyncio.CancelledError:
+			raise
+		except Exception as exc:
+			# A lookup/network failure is inconclusive; do not freeze the bot.
+			print(
+				f"[BOT_STATUS] unable to check @{username}: {type(exc).__name__}",
+				flush=True,
+			)
+			continue
+
+		if not (
+			getattr(entity, "deleted", False)
+			or getattr(entity, "restricted", False)
+		):
+			continue
+
+		now = int(app_now().timestamp())
+		async with database_stores._database.transaction(write=True) as conn:
+			updated = await conn.fetchrow(
+				f"""
+				UPDATE {table}
+				SET bot_status = 'frozen', updated_at = $1
+				WHERE bot_username = $2
+				  AND bot_category = 'tower'
+				  AND bot_status = 'used'
+				RETURNING bot_id
+				""",
+				now, username,
+			)
+		if updated is not None:
+			print(
+				f"[BOT_STATUS] @{username} is deleted/restricted; marked frozen",
+				flush=True,
+			)
+			try:
+				await _telegram_call_with_retry(
+					"send tower bot freeze notification",
+					lambda: ControlPanel(SharedConfig.get_all()).send(
+						message_text=f"❗️ @{username} 已经被冻结",
+					),
+				)
+			except Exception as exc:
+				print(
+					f"[BOT_STATUS] freeze notification failed for @{username}: {exc}",
+					flush=True,
+				)
+
+
+async def _bot_status_worker(userbot) -> None:
+	while True:
+		await asyncio.sleep(BOT_STATUS_CHECK_INTERVAL_SECONDS)
+		try:
+			await check_bot_status(userbot)
+		except asyncio.CancelledError:
+			raise
+		except Exception as exc:
+			print(f"[BOT_STATUS] periodic check failed: {type(exc).__name__}", flush=True)
 
 
 class SendingBotUnavailableError(RuntimeError):
@@ -10056,6 +10143,7 @@ async def main() -> None:
 	video_bot_task = backup_bot_task = None
 	userbot_task = userbot_backup_task = None
 	userbot_stock_forward_task = None
+	bot_status_task = None
 	database_keepalive_task = None
 	cache_cleanup_task = asyncio.create_task(SEND_BOT_CACHE.cleanup_worker())
 
@@ -10121,6 +10209,7 @@ async def main() -> None:
 					print(f"[USERBOT_ERROR] {task.exception()}", flush=True)
 			userbot_task.add_done_callback(report_userbot_result)
 			userbot_backup_task = asyncio.create_task(_userbot_backup_worker(userbot), name="userbot_backup")
+			bot_status_task = asyncio.create_task(_bot_status_worker(userbot), name="bot_status_check")
 
 		await say_hello_to_x_man(bot_name)
 
@@ -10211,6 +10300,7 @@ async def main() -> None:
 				forward_worker, maintenance_worker, hot_worker,
 				video_bot_task, backup_bot_task, userbot_task, userbot_backup_task,
 				userbot_stock_forward_task,
+				bot_status_task,
 				database_keepalive_task, cache_cleanup_task,
 			) if task is not None
 		)]

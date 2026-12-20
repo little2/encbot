@@ -21,6 +21,7 @@ import secrets
 import string
 import time
 
+from aiogram.enums import ChatAction
 from aiogram.exceptions import (
     TelegramAPIError, TelegramForbiddenError, TelegramNotFound,
     TelegramUnauthorizedError,
@@ -192,12 +193,15 @@ async def on_media(
             is_tower_available = False
             print("塔台机器人配置不完整，请联系服务站 @ztTowerServiceBOT。",flush=True)
         else:
+            tower_bot = None
             try:
                 async with Bot(token=tower_info['bot_token']) as tower_bot:
                     tower_user = await tower_bot.get_me(request_timeout=10)
                     if not tower_user.is_bot or not tower_user.username:
                         print("塔台机器人资料异常，请联系服务站 @ztTowerServiceBOT。", flush=True)
                         is_tower_available = False
+
+                    
             except (TokenValidationError, TelegramUnauthorizedError, TelegramForbiddenError, TelegramNotFound) as exc:
                 logging.warning(f"塔台机器人{tower_info['bot_username']}验证失败：%s", type(exc).__name__)
                 await database_pool.execute("""
@@ -209,6 +213,27 @@ async def on_media(
                 logging.warning(f"暂时无法验证塔台机器人{tower_info['bot_username']}：%s", type(exc).__name__)
                 await message.reply("暂时无法验证塔台状态，请稍后重新发送媒体。")
                 return
+            except Exception as exc:
+                logging.error(f"验证塔台机器人{tower_info['bot_username']}时发生未知错误：%s", type(exc).__name__)
+                is_tower_available = False
+
+            if tower_bot is None:
+                is_tower_available = False
+            else:
+                try:
+                    
+                    await tower_bot.send_chat_action(
+                        chat_id=f"{user_id}",
+                        action=ChatAction.TYPING
+                    )
+
+                    await tower_bot.send_message(
+                        chat_id=f"{user_id}",
+                        text="塔台机器人已准备就绪。"
+                    )
+                except Exception as exc:
+                    logging.error(f"{tower_info['bot_username']}发送打字状态时发生未知错误：%s", type(exc).__name__)
+                    is_tower_available = False
 
 
 

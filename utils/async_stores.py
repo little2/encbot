@@ -489,6 +489,60 @@ class DatabaseStores:
     async def __aexit__(self, *exc):
         await self.close()
 
+from telethon import errors, types
+
+
+async def check_bot_status(client, username: str) -> dict:
+    try:
+        bot = await client.get_entity(username)
+
+        if not isinstance(bot, types.User) or not bot.bot:
+            return {"status": "not_bot"}
+
+        if bot.deleted:
+            return {"status": "deleted"}
+
+        reasons = bot.restriction_reason or []
+
+        for r in reasons:
+            if r.reason == "terms" or (
+                "violated telegram's terms of service"
+                in r.text.lower().replace("’", "'")
+            ):
+                return {
+                    "status": "terms_restricted",
+                    "platform": r.platform,
+                    "reason": r.reason,
+                    "text": r.text
+                }
+
+        if bot.restricted or reasons:
+            return {
+                "status": "restricted",
+                "reasons": [r.to_dict() for r in reasons]
+            }
+
+        return {"status": "unrestricted"}
+
+    except (
+        errors.UsernameNotOccupiedError,
+        errors.UsernameInvalidError,
+        ValueError
+    ):
+        return {"status": "not_found"}
+
+    except errors.FloodWaitError as e:
+        return {
+            "status": "flood_wait",
+            "seconds": e.seconds
+        }
+
+    except (errors.RPCError, OSError) as e:
+        return {
+            "status": "unknown",
+            "error": str(e)
+        }
+
 
 async def database_keepalive_worker(stores: DatabaseStores) -> None:
     while True:

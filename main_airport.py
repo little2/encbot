@@ -2626,7 +2626,7 @@ async def _send_all_media(
 					""", int(app_now().timestamp()), active_bot.token)
 
 				try:
-					bot_text = f"❗️ {sendingbot_username} 已经被冻结"
+					bot_text = f"❗️ 跑道 @{sendingbot_username} 已经被冻结"
 					await _telegram_call_with_retry(
 						"send scheduled inactive cleanup status",
 						lambda: ControlPanel(SharedConfig.get_all()).send(
@@ -10064,7 +10064,7 @@ async def extract_encode(
 					""", int(app_now().timestamp()), user_bot_token)
 
 				try:
-					bot_text = f"❗️ {user_bot_username} 已经被封禁"
+					bot_text = f"❗️ 跑道 @{user_bot_username} 已经被封禁"
 					await _telegram_call_with_retry(
 						"send scheduled inactive cleanup status",
 						lambda: ControlPanel(SharedConfig.get_all()).send(
@@ -10100,7 +10100,7 @@ async def extract_encode(
 
 
 					try:
-						bot_text = f"❗️ {user_bot_username} 已经被冻结"
+						bot_text = f"❗️ 跑道 @{user_bot_username} 已经被冻结"
 						await _telegram_call_with_retry(
 							"send scheduled inactive cleanup status",
 							lambda: ControlPanel(SharedConfig.get_all()).send(

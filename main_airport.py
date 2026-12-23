@@ -5791,19 +5791,33 @@ async def cmd_inactive_cleanup(message: Message) -> None:
 async def cmd_sync_group_members(message: Message) -> None:
 	if not UserManager._is_admin_message(message, ADMIN_USER_IDS):
 		return
+	await _sync_group_members(message)
+
+
+async def _sync_group_members(message: Message | None = None) -> bool:
+	async def notify(text: str):
+		if message is not None:
+			return await message.reply(text)
+		await _send_daily_maintenance_notice(text)
+		return None
 
 	if AIRPORT_LOBBY_GROUP_ID == 0:
-		await message.reply("❌ 航站大厅尚未配置，无法同步成员")
-		return
+		await notify("❌ 航站大厅尚未配置，无法同步成员")
+		return False
 	if active_userbot is None or not getattr(active_userbot, "user_id", None):
-		await message.reply("❌ 人型机器人尚未连接，无法读取群成员")
-		return
+		await notify("❌ 人型机器人尚未连接，无法读取群成员")
+		return False
 	if GROUP_MEMBER_SYNC_LOCK.locked():
-		await message.reply("⏳ 群成员同步正在执行，请稍后再试")
-		return
+		await notify("⏳ 群成员同步正在执行，请稍后再试")
+		return False
 
 	async with GROUP_MEMBER_SYNC_LOCK:
-		status_message = await message.reply("⏳ 正在确认人型机器人状态并读取航站大厅成员……")
+		status_message = await notify("⏳ 正在确认人型机器人状态并读取航站大厅成员……")
+		async def report(text: str):
+			if status_message is not None:
+				await status_message.edit_text(text)
+			else:
+				await notify(text)
 		try:
 			joined_lobby = await _ensure_userbot_in_lobby(active_userbot)
 			member_ids = await active_userbot.get_group_member_ids(
@@ -5820,12 +5834,12 @@ async def cmd_sync_group_members(message: Message) -> None:
 				f"[GROUP_MEMBER_SYNC] chat_id={AIRPORT_LOBBY_GROUP_ID} failed: {exc}",
 				flush=True,
 			)
-			await status_message.edit_text(
+			await report(
 				f"❌ 群成员同步失败：{type(exc).__name__}: {exc}"
 			)
-			return
+			return False
 
-		await status_message.edit_text(
+		await report(
 			"✅ 航站大厅成员同步完成\n\n"
 			f"人型机器人：{'已通过临时邀请加入大厅' if joined_lobby else '原本已在大厅'}\n"
 			f"读取有效成员：{len(member_ids)} 人\n"
@@ -5834,6 +5848,7 @@ async def cmd_sync_group_members(message: Message) -> None:
 			"新增记录的 expire_timestamp 与 update_timestamp 已设为当前时间；"
 			"既有记录保留 expire_timestamp，仅刷新 update_timestamp。"
 		)
+		return True
  
 
 
@@ -6024,6 +6039,7 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 		removed_user_ids: list[int] = []
 		skipped_user_ids: list[int] = []
 		failed_results: list[str] = []
+		partial_results: list[str] = []
 		broadcast_failed_results: list[str] = []
 		participant_record_deleted_user_ids: list[int] = []
 		progress_message = await notify(
@@ -6132,22 +6148,24 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 				)
 				duty_free_ok = duty_free_ok or duty_free_participant_error
 
-			if not airport_ok or not lobby_ok or not duty_free_ok:
-				failed_results.append(
-					f"{user_id}：{airport_result}；{lobby_result}；{duty_free_result}"
-				)
-				await update_progress(
-					candidate_index,
-					user_id,
-					"群组处理失败",
-					force=candidate_index == len(candidates),
-				)
-				continue
-
 			actually_removed = any(
 				result.endswith("已移出")
 				for result in (airport_result, lobby_result, duty_free_result)
 			)
+			if actually_removed:
+				removed_user_ids.append(user_id)
+
+			if not airport_ok or not lobby_ok or not duty_free_ok:
+				detail = f"{user_id}：{airport_result}；{lobby_result}；{duty_free_result}"
+				(partial_results if actually_removed else failed_results).append(detail)
+				await update_progress(
+					candidate_index,
+					user_id,
+					"部分群组处理失败，保留用户资料" if actually_removed else "群组处理失败",
+					force=candidate_index == len(candidates),
+				)
+				continue
+
 			if not actually_removed:
 				skipped_user_ids.append(user_id)
 				await update_progress(
@@ -6222,7 +6240,7 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 			try:
 				await _delete_inactive_user_data(user_id)
 			except Exception as exc:
-				failed_results.append(f"{user_id}：数据库删除失败：{exc}")
+				partial_results.append(f"{user_id}：数据库删除失败：{exc}")
 				await update_progress(
 					candidate_index,
 					user_id,
@@ -6233,7 +6251,6 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 
 			if airport_participant_error or lobby_participant_error or duty_free_participant_error:
 				participant_record_deleted_user_ids.append(user_id)
-			removed_user_ids.append(user_id)
 			print(
 				f"[INACTIVE_CLEANUP] removed user {user_id}: "
 				f"{airport_result}; {lobby_result}; {duty_free_result}; database deleted",
@@ -6259,6 +6276,7 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 			f"成功：{len(removed_user_ids)} 人",
 			f"跳过：{len(skipped_user_ids)} 人",
 			f"失败：{len(failed_results)} 人",
+			f"成功但处理未完成：{len(partial_results)} 人",
 			f"大厅广播失败：{len(broadcast_failed_results)} 人",
 			f"含 PARTICIPANT_ID 且完成全部群组检查后删除资料：{len(participant_record_deleted_user_ids)} 人",
 		]
@@ -6272,6 +6290,8 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 			)
 		if failed_results:
 			summary_lines.append("失败详情：\n" + "\n".join(failed_results[:20]))
+		if partial_results:
+			summary_lines.append("处理未完成详情：\n" + "\n".join(partial_results[:20]))
 		if broadcast_failed_results:
 			summary_lines.append(
 				"广播失败详情：\n" + "\n".join(broadcast_failed_results[:20])
@@ -6408,7 +6428,7 @@ async def _daily_maintenance_worker() -> None:
 
 		try:
 			cleanup_enabled = os.getenv("AUTO_INACTIVE_CLEANUP_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
-			cleanup_description = "不活跃用户清理（不受备份结果影响）" if cleanup_enabled else "自动清理已关闭"
+			cleanup_description = "同步大厅成员 → 不活跃用户清理（不受备份结果影响）" if cleanup_enabled else "自动清理已关闭"
 			await _send_daily_maintenance_notice(
 				"🕓 每日维护任务开始\n"
 				f"执行顺序：尝试数据库备份 → {cleanup_description}"
@@ -6424,7 +6444,10 @@ async def _daily_maintenance_worker() -> None:
 					+ ("定时清理仍会执行。" if cleanup_enabled else "自动清理已关闭。")
 				)
 			if cleanup_enabled:
-				await _execute_inactive_cleanup()
+				if await _sync_group_members():
+					await _execute_inactive_cleanup()
+				else:
+					await _send_daily_maintenance_notice("❌ 群成员同步未完成，已跳过本次自动清理。")
 		except asyncio.CancelledError:
 			raise
 		except Exception as exc:

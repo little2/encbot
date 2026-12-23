@@ -243,7 +243,7 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 _is_admin_message=lambda current, admin_ids: current.from_user.id in admin_ids,
             ),
         )
-        load_functions({"cmd_sync_group_members"}, self.ns)
+        load_functions({"cmd_sync_group_members", "_sync_group_members"}, self.ns)
 
         await self.ns["cmd_sync_group_members"](message)
 
@@ -396,13 +396,28 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, ['飞机场', '航站大厅'])
         self.assertIsNone(await self.stores.users.get(1))
 
+    async def test_cleanup_counts_removal_as_success_when_another_chat_fails(self):
+        calls, summary = await self.run_cleanup_with_results([
+            (True, '飞机场已移出', False),
+            (False, 'PARTICIPANT_ID', True),
+            (False, '免税店 chat not found', False),
+        ])
+        self.assertEqual(len(calls), 3)
+        self.assertIn('成功：1 人', summary)
+        self.assertIn('失败：0 人', summary)
+        self.assertIn('成功但处理未完成：1 人', summary)
+        self.assertIn('免税店 chat not found', summary)
+        self.ns['_delete_inactive_user_data'].assert_not_awaited()
+        self.assertIsNotNone(await self.stores.users.get(1))
+
     async def test_cleanup_database_failure_retains_record_after_all_chats_checked(self):
         calls, summary = await self.run_cleanup_with_results(
             [(True, '已移出', False)] * 3, delete_error=RuntimeError('database offline'))
         self.assertEqual(calls, ['飞机场', '航站大厅', '免税店'])
         self.assertIsNotNone(await self.stores.users.get(1))
-        self.assertIn('失败：1 人', summary)
-        self.assertIn('成功：0 人', summary)
+        self.assertIn('失败：0 人', summary)
+        self.assertIn('成功：1 人', summary)
+        self.assertIn('数据库删除失败', summary)
 
     async def test_cleanup_edits_progress_message_while_processing(self):
         await self.run_cleanup_with_results([(True, '已移出', False)] * 3)
@@ -542,6 +557,7 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_daily_cleanup_runs_regardless_of_backup_result_or_exception(self):
         self.ns.update(_send_daily_maintenance_notice=AsyncMock(), _run_scheduled_backup=AsyncMock(),
+                       _sync_group_members=AsyncMock(return_value=True),
                        _execute_inactive_cleanup=AsyncMock(), DAILY_MAINTENANCE_HOUR=4,
                        DAILY_MAINTENANCE_MINUTE=0, TERMINAL_ID=0, timedelta=__import__('datetime').timedelta)
         load_functions({'_daily_maintenance_worker', '_next_daily_maintenance_time'}, self.ns)
@@ -549,10 +565,27 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.ns['_run_scheduled_backup'].side_effect = outcome if isinstance(outcome, Exception) else None
             self.ns['_run_scheduled_backup'].return_value = outcome
             self.ns['_execute_inactive_cleanup'].reset_mock()
+            self.ns['_sync_group_members'].reset_mock()
             with patch('asyncio.sleep', new=AsyncMock(side_effect=[None, asyncio.CancelledError()])):
                 with self.assertRaises(asyncio.CancelledError):
                     await self.ns['_daily_maintenance_worker']()
             self.ns['_execute_inactive_cleanup'].assert_awaited_once()
+            self.ns['_sync_group_members'].assert_awaited_once()
+
+    async def test_daily_cleanup_skips_when_member_sync_fails(self):
+        self.ns.update(_send_daily_maintenance_notice=AsyncMock(),
+                       _run_scheduled_backup=AsyncMock(),
+                       _sync_group_members=AsyncMock(return_value=False),
+                       _execute_inactive_cleanup=AsyncMock(), DAILY_MAINTENANCE_HOUR=4,
+                       DAILY_MAINTENANCE_MINUTE=0, TERMINAL_ID=0, timedelta=timedelta)
+        load_functions({'_daily_maintenance_worker', '_next_daily_maintenance_time'}, self.ns)
+        with patch.dict(os.environ, {'AUTO_INACTIVE_CLEANUP_ENABLED': 'true'}):
+            with patch('asyncio.sleep', new=AsyncMock(side_effect=[None, asyncio.CancelledError()])):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.ns['_daily_maintenance_worker']()
+        self.ns['_sync_group_members'].assert_awaited_once()
+        self.ns['_execute_inactive_cleanup'].assert_not_awaited()
+        self.assertIn('跳过本次自动清理', self.ns['_send_daily_maintenance_notice'].await_args.args[0])
 
     async def test_daily_cleanup_does_not_run_when_worker_is_cancelled_during_backup(self):
         self.ns.update(_send_daily_maintenance_notice=AsyncMock(),

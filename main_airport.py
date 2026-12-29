@@ -6030,23 +6030,18 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 		now_timestamp = int(app_now().timestamp())
 		scan_progress = await notify("⏳ 不活跃用户清理已开始，正在筛选候选名单…")
 		candidates = await _get_inactive_candidates(now_timestamp, progress_message=scan_progress)
-		if not candidates:
-			await notify(
-				f"目前没有通行证过期超过 {INACTIVE_EXPIRE_DAYS} 天的用户"
-			)
-			return True
 
 		removed_user_ids: list[int] = []
 		skipped_user_ids: list[int] = []
 		failed_results: list[str] = []
 		partial_results: list[str] = []
 		broadcast_failed_results: list[str] = []
-		participant_record_deleted_user_ids: list[int] = []
+		participant_error_user_ids: set[int] = set()
 		progress_message = await notify(
 			f"🧹 不活跃用户清理进行中\n\n"
 			f"进度：0/{len(candidates)}（0%）\n"
 			"阶段：准备开始"
-		)
+		) if candidates else scan_progress
 		last_progress_at = 0.0
 
 		async def update_progress(
@@ -6061,7 +6056,7 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 			if not force and now - last_progress_at < 2.0:
 				return
 			last_progress_at = now
-			percentage = processed * 100 // len(candidates)
+			percentage = processed * 100 // len(candidates) if candidates else 100
 			lines = [
 				"🧹 不活跃用户清理进行中",
 				"",
@@ -6148,6 +6143,9 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 				)
 				duty_free_ok = duty_free_ok or duty_free_participant_error
 
+			if airport_participant_error or lobby_participant_error or duty_free_participant_error:
+				participant_error_user_ids.add(user_id)
+
 			actually_removed = any(
 				result.endswith("已移出")
 				for result in (airport_result, lobby_result, duty_free_result)
@@ -6161,7 +6159,7 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 				await update_progress(
 					candidate_index,
 					user_id,
-					"部分群组处理失败，保留用户资料" if actually_removed else "群组处理失败",
+					"部分群组处理失败" if actually_removed else "群组处理失败",
 					force=candidate_index == len(candidates),
 				)
 				continue
@@ -6171,7 +6169,7 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 				await update_progress(
 					candidate_index,
 					user_id,
-					"未实际移出任何群组或频道，保留用户资料",
+					"未实际移出任何群组或频道",
 					force=candidate_index == len(candidates),
 				)
 				continue
@@ -6187,8 +6185,7 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 								"🛫 机场成员清理通知\n\n"
 								f"你的飞行通行证已经过期 {expired_days} 天，"
 								f"超过机场设定的 {INACTIVE_EXPIRE_DAYS} 天不活跃期限。"
-								"系统已将你移出原先所在的「镇泰飞机场」「航站大厅」或「免税店」，"
-								"并清除相关通行证数据。\n\n"
+								"系统已将你移出原先所在的「镇泰飞机场」「航站大厅」或「免税店」。\n\n"
 								"这不是黑名单封禁，之后仍可按照届时的入场规则重新申请加入。"
 								"https://t.me/jczl2pbot"
 							),
@@ -6236,24 +6233,9 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 				# 		flush=True,
 				# 	)
 
-			await update_progress(candidate_index - 1, user_id, "删除用户资料")
-			try:
-				await _delete_inactive_user_data(user_id)
-			except Exception as exc:
-				partial_results.append(f"{user_id}：数据库删除失败：{exc}")
-				await update_progress(
-					candidate_index,
-					user_id,
-					"数据库删除失败",
-					force=candidate_index == len(candidates),
-				)
-				continue
-
-			if airport_participant_error or lobby_participant_error or duty_free_participant_error:
-				participant_record_deleted_user_ids.append(user_id)
 			print(
 				f"[INACTIVE_CLEANUP] removed user {user_id}: "
-				f"{airport_result}; {lobby_result}; {duty_free_result}; database deleted",
+				f"{airport_result}; {lobby_result}; {duty_free_result}",
 				flush=True,
 			)
 			await update_progress(
@@ -6263,23 +6245,30 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 				force=candidate_index == len(candidates),
 			)
 
-		await update_progress(
-			len(candidates),
-			None,
-			"全部处理完成，正在发送汇总",
-			force=True,
-		)
-
+		await update_progress(len(candidates), None, "全部成员检查完成，正在清理过期通行证", force=True)
 		summary_lines = [
-			"✅ 不活跃用户清理完成",
 			f"候选：{len(candidates)} 人",
 			f"成功：{len(removed_user_ids)} 人",
 			f"跳过：{len(skipped_user_ids)} 人",
 			f"失败：{len(failed_results)} 人",
 			f"成功但处理未完成：{len(partial_results)} 人",
 			f"大厅广播失败：{len(broadcast_failed_results)} 人",
-			f"含 PARTICIPANT_ID 且完成全部群组检查后删除资料：{len(participant_record_deleted_user_ids)} 人",
 		]
+		try:
+			deleted_ids = await database_stores.delete_expired_passes(_inactive_cutoff_timestamp())
+		except Exception as exc:
+			cleanup_ok = False
+			summary_lines.insert(0, f"❌ 群组检查完成，过期通行证数据库删除失败：{exc}")
+		else:
+			cleanup_ok = True
+			for user_id in deleted_ids:
+				user_manager.clear_user_state(user_id)
+			summary_lines.insert(0, "✅ 不活跃用户清理完成")
+			summary_lines.append(f"已删除过期通行证：{len(deleted_ids)} 条")
+			summary_lines.append(
+				f"含 PARTICIPANT_ID 且完成全部群组检查后删除资料：{len(participant_error_user_ids.intersection(deleted_ids))} 人"
+			)
+			await update_progress(len(candidates), None, "全部处理完成，正在发送汇总", force=True)
 		if removed_user_ids:
 			summary_lines.append(
 				"成功用户：" + ", ".join(map(str, removed_user_ids[:50]))
@@ -6297,7 +6286,7 @@ async def _execute_inactive_cleanup(message: Message | None = None) -> bool:
 				"广播失败详情：\n" + "\n".join(broadcast_failed_results[:20])
 			)
 		await notify("\n".join(summary_lines))
-		return True
+		return cleanup_ok
 
 
 async def _send_daily_maintenance_notice(text: str) -> None:

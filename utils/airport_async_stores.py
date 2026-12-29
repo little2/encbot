@@ -950,6 +950,13 @@ class AirportDatabaseStores(DatabaseStores):
     received_media: ReceivedMediaStore
     shared_invite_links: SharedInviteLinkStore
 
+    async def delete_expired_passes(self, cutoff: int) -> list[int]:
+        async with self._database.transaction(write=True) as conn:
+            rows = await conn.fetch("""
+                DELETE FROM user_expire WHERE expire_timestamp <= $1 RETURNING user_id
+            """, int(cutoff))
+        return [int(row["user_id"]) for row in rows]
+
     async def list_active_tower_usernames(self) -> list[str]:
         table = "public.managed_bots" if self.backend == "postgresql" else "managed_bots"
         async with self._database.transaction() as conn:

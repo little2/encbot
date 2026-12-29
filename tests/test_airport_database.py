@@ -331,27 +331,27 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已移除：1 人", report)
         self.assertIn("1｜1｜已移除", report)
 
-    async def run_cleanup_with_results(self, results, *, duty_free_id=-103, delete_error=None):
-        await self.stores.users.update(1, NOW - 86401)
-        calls = []
-        async def remove(chat_id, user_id, name):
-            calls.append(name)
-            return results[len(calls) - 1]
-        async def delete(user_id):
-            self.assertEqual(len(calls), 3 if duty_free_id else 2)
-            if delete_error:
-                raise delete_error
-            await self.stores.users.remove(user_id)
+    def prepare_inactive_cleanup(self, remove, duty_free_id=-103):
         self.ns.update(
             INACTIVE_EXPIRE_DAYS=1, INACTIVE_CLEANUP_LOCK=asyncio.Lock(), KEY_MAN_ID=0,
             TERMINAL_CHANNEL_ID=-101, AIRPORT_LOBBY_GROUP_ID=-102,
             AIRPORT_DUTY_FREE_GROUP_ID=duty_free_id,
             _remove_inactive_user_from_chat=AsyncMock(side_effect=remove),
-            _delete_inactive_user_data=AsyncMock(side_effect=delete),
+            user_manager=Mock(spec=AsyncUserManager),
             _telegram_call_with_retry=self.telegram_call,
         )
         load_functions({'_execute_inactive_cleanup', '_inactive_cutoff_timestamp',
                         '_is_inactive_candidate', '_get_inactive_candidates'}, self.ns)
+
+    async def run_cleanup_with_results(self, results, *, duty_free_id=-103):
+        await self.stores.users.update(1, NOW - 86401)
+        calls = []
+
+        async def remove(chat_id, user_id, name):
+            calls.append(name)
+            return results[len(calls) - 1]
+
+        self.prepare_inactive_cleanup(remove, duty_free_id)
         message = SimpleNamespace(reply=AsyncMock())
         await self.ns['_execute_inactive_cleanup'](message)
         self.last_cleanup_message = message
@@ -361,33 +361,32 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
         for error_index in (None, 0, 1, 2):
             with self.subTest(error_index=error_index):
                 results = [(False, 'PARTICIPANT_ID', True)
-                           if error_index == 'all' or i == error_index else (True, '已移出', False)
+                           if i == error_index else (True, '已移出', False)
                            for i in range(3)]
                 calls, summary = await self.run_cleanup_with_results(results)
                 self.assertEqual(calls, ['飞机场', '航站大厅', '免税店'])
-                self.ns['_delete_inactive_user_data'].assert_awaited_once_with(1)
+                self.ns['user_manager'].clear_user_state.assert_called_once_with(1)
                 self.assertIsNone(await self.stores.users.get(1))
                 self.assertIn('成功：1 人', summary)
 
-    async def test_cleanup_keeps_record_when_no_chat_actually_removed_user(self):
+    async def test_cleanup_deletes_expired_pass_when_no_chat_actually_removed_user(self):
         for result in ((False, 'PARTICIPANT_ID', True), (True, '原本不在群内', False)):
             with self.subTest(result=result):
                 calls, summary = await self.run_cleanup_with_results([result] * 3)
                 self.assertEqual(calls, ['飞机场', '航站大厅', '免税店'])
-                self.ns['_delete_inactive_user_data'].assert_not_awaited()
-                self.assertIsNotNone(await self.stores.users.get(1))
+                self.assertIsNone(await self.stores.users.get(1))
+                self.assertIn('已删除过期通行证：1 条', summary)
                 self.assertIn('成功：0 人', summary)
                 self.assertIn('跳过：1 人', summary)
 
-    async def test_cleanup_keeps_record_if_any_chat_fails_and_still_checks_duty_free(self):
+    async def test_cleanup_deletes_expired_pass_after_checking_even_failed_chats(self):
         for failure_index in range(3):
             with self.subTest(failure_index=failure_index):
                 results = [(False, '权限不足', False) if i == failure_index
                            else (False, 'PARTICIPANT_ID', True) for i in range(3)]
                 calls, summary = await self.run_cleanup_with_results(results)
                 self.assertEqual(calls, ['飞机场', '航站大厅', '免税店'])
-                self.ns['_delete_inactive_user_data'].assert_not_awaited()
-                self.assertIsNotNone(await self.stores.users.get(1))
+                self.assertIsNone(await self.stores.users.get(1))
                 self.assertIn('失败：1 人', summary)
 
     async def test_cleanup_allows_unconfigured_duty_free_after_checking_required_chats(self):
@@ -407,17 +406,55 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('失败：0 人', summary)
         self.assertIn('成功但处理未完成：1 人', summary)
         self.assertIn('免税店 chat not found', summary)
-        self.ns['_delete_inactive_user_data'].assert_not_awaited()
-        self.assertIsNotNone(await self.stores.users.get(1))
+        self.assertIsNone(await self.stores.users.get(1))
 
     async def test_cleanup_database_failure_retains_record_after_all_chats_checked(self):
-        calls, summary = await self.run_cleanup_with_results(
-            [(True, '已移出', False)] * 3, delete_error=RuntimeError('database offline'))
+        with patch.object(self.stores, 'delete_expired_passes', side_effect=RuntimeError('database offline')):
+            calls, summary = await self.run_cleanup_with_results([(True, '已移出', False)] * 3)
         self.assertEqual(calls, ['飞机场', '航站大厅', '免税店'])
         self.assertIsNotNone(await self.stores.users.get(1))
         self.assertIn('失败：0 人', summary)
         self.assertIn('成功：1 人', summary)
         self.assertIn('数据库删除失败', summary)
+        self.ns['user_manager'].clear_user_state.assert_not_called()
+
+    async def test_cleanup_waits_for_last_check_and_uses_current_expiry(self):
+        cutoff = NOW - 2 * 86400
+        for uid, expiry in [(1, cutoff - 1), (2, cutoff), (3, cutoff + 1), (4, cutoff + 2)]:
+            await self.stores.users.update(uid, expiry)
+
+        async def remove(chat_id, user_id, name):
+            if user_id == 2 and name == '免税店':
+                self.assertIsNotNone(await self.stores.users.get(1))
+                await self.stores.users.update(1, NOW + 86400)
+                self.ns['app_now'] = lambda: datetime.fromtimestamp(NOW + 1, timezone.utc)
+            return True, '已移出', False
+
+        self.prepare_inactive_cleanup(remove)
+        self.ns['INACTIVE_EXPIRE_DAYS'] = 2
+        message = SimpleNamespace(reply=AsyncMock())
+        self.assertTrue(await self.ns['_execute_inactive_cleanup'](message))
+
+        self.assertEqual(self.ns['_remove_inactive_user_from_chat'].await_count, 6)
+        users = await self.stores.users.list_users()
+        self.assertEqual(set(users), {1, 4})
+        self.assertEqual(users[1].expire_timestamp, NOW + 86400)
+        self.assertCountEqual(
+            [call.args[0] for call in self.ns['user_manager'].clear_user_state.call_args_list], [2, 3])
+        self.assertIn('已删除过期通行证：2 条', message.reply.await_args.args[0])
+
+    async def test_cleanup_deletes_expired_pass_even_without_chat_candidates(self):
+        self.prepare_inactive_cleanup([])
+        await self.stores.users.update(99, NOW - 86400)
+        await self.stores.users.update(1, NOW + 3600)
+        message = SimpleNamespace(reply=AsyncMock())
+
+        self.assertTrue(await self.ns['_execute_inactive_cleanup'](message))
+
+        self.ns['_remove_inactive_user_from_chat'].assert_not_awaited()
+        self.assertEqual(set(await self.stores.users.list_users()), {1})
+        self.assertIn('候选：0 人', message.reply.await_args.args[0])
+        self.assertIn('已删除过期通行证：1 条', message.reply.await_args.args[0])
 
     async def test_cleanup_edits_progress_message_while_processing(self):
         await self.run_cleanup_with_results([(True, '已移出', False)] * 3)
@@ -428,8 +465,10 @@ class AirportDatabaseTests(unittest.IsolatedAsyncioTestCase):
             call.args[0]
             for call in progress_message.edit_text.await_args_list
         ]
-        self.assertIn('进度：0/1（0%）', progress_updates[0])
+        member_updates = [text for text in progress_updates if text.startswith('🧹 不活跃用户清理进行中')]
+        self.assertIn('进度：0/1（0%）', member_updates[0])
         self.assertTrue(any('当前用户：1' in text for text in progress_updates))
+        self.assertIn('全部成员检查完成，正在清理过期通行证', member_updates[-2])
         self.assertIn('进度：1/1（100%）', progress_updates[-1])
         self.assertIn('全部处理完成', progress_updates[-1])
 

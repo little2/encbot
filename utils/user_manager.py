@@ -196,6 +196,9 @@ class UserManager:
 
 	def delete_inactive_user_data(self, user_id: int) -> None:
 		self._user_expire_cache.remove(user_id)
+		self.clear_user_state(user_id)
+
+	def clear_user_state(self, user_id: int) -> None:
 		for store in self._user_state_stores:
 			store.pop(user_id, None)
 
@@ -212,5 +215,4 @@ class AsyncUserManager(UserManager):
 
 	async def delete_inactive_user_data(self, user_id: int) -> None:
 		await self._user_expire_cache.remove(user_id)
-		for store in self._user_state_stores:
-			store.pop(user_id, None)
+		self.clear_user_state(user_id)

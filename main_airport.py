@@ -2260,11 +2260,7 @@ async def _set_bot_status(bot_token: str, bot_status: str) -> bool:
 从侯选人找到接任者机器人
 '''
 async def _find_bot_successor(bot_category, bot_group_id, user_client, excluded_tokens: set[str],) -> dict[str, Any] | None:
-	"""Find the bot assigned to this terminal, in priority order.
-
-	When ``include_environment`` is false, the environment is skipped so a
-	failed environment-selected bot can be replaced by a database successor.
-	"""
+	"""Promote a verified runway bot if this terminal still needs a successor."""
 	global database_stores
 	successor = None
 
@@ -2275,8 +2271,8 @@ async def _find_bot_successor(bot_category, bot_group_id, user_client, excluded_
 				sqlite_path=user_expire_db_path,
 				database_url=os.getenv("DATABASE_URL", ""),
 			)
-		async with database_stores._database.transaction(write=True) as conn:
-
+		group_id = int(bot_group_id)
+		async with database_stores._database.transaction() as conn:
 			free_rows = await conn.fetch("""
 				SELECT bot_id, bot_username, bot_token, bot_group_id
 				FROM managed_bots
@@ -2285,64 +2281,54 @@ async def _find_bot_successor(bot_category, bot_group_id, user_client, excluded_
 				ORDER BY created_at ASC, bot_id ASC
 				LIMIT 10 OFFSET 12;
 			""")
-			if free_rows:
-				for free_row in free_rows:
-					name = str(free_row["bot_username"] or "").strip().lstrip("@")
-					token = str(free_row["bot_token"] or "").strip()
-					bot_id = free_row["bot_id"]
-					previous_group_id = free_row["bot_group_id"]
+		for free_row in free_rows:
+			name = str(free_row["bot_username"] or "").strip().lstrip("@")
+			token = str(free_row["bot_token"] or "").strip()
+			if not name or not token or token in excluded_tokens:
+				continue
 
+			try:
+				result = await _check_bot_avalible(token, name, user_client=user_client)
+			except Exception as exc:
+				print(f"[BOT_SUCCESSOR] @{name} 检查失败：{type(exc).__name__}，跳过候选者。", flush=True)
+				continue
+			if not result or not result.get("ok"):
+				continue
 
-					if not name or not token or token in excluded_tokens:
-						continue
+			async with database_stores._database.transaction(write=True) as conn:
+				# 没有塔台时没有可锁的记录。SQLite 写事务已通过 BEGIN IMMEDIATE 串行化写入。
+				if database_stores.backend == "postgresql":
+					await conn.execute("LOCK TABLE managed_bots IN SHARE ROW EXCLUSIVE MODE")
+				active_tower = await conn.fetchrow("""
+					SELECT 1 FROM managed_bots
+					WHERE bot_group_id = $1 AND bot_category = $2 AND bot_status = 'used'
+					LIMIT 1
+				""", group_id, bot_category)
+				if active_tower is not None:
+					return None
 
-					try:
-						result = await _check_bot_avalible(token, name, user_client=user_client)
-					except Exception as exc:
-						print(f"[BOT_SUCCESSOR] @{name} 检查失败：{type(exc).__name__}，跳过候选者。", flush=True)
-						continue
-					if result and result.get('ok'):
+				claimed = await conn.fetchrow("""
+					UPDATE managed_bots
+					SET bot_category = $1, bot_group_id = $2, updated_at = $3
+					WHERE bot_id = $4 AND bot_status = 'used' AND bot_category = 'runway'
+					  AND bot_group_id = $5 AND bot_token = $6
+					RETURNING bot_id
+				""", bot_category, group_id, int(app_now().timestamp()), free_row["bot_id"],
+					free_row["bot_group_id"], token)
+			if claimed is None:
+				continue
 
-
-						# 只抢占仍保持原状态和原归属的记录。
-						claimed = await conn.fetchrow(
-								"""
-								UPDATE managed_bots
-								SET bot_category = $1,
-									bot_group_id = $2,
-									updated_at = $3
-								WHERE bot_id = $4
-								AND bot_status = 'used'
-								AND bot_category = 'runway'
-								AND bot_group_id = $5
-								AND bot_token = $6
-								RETURNING bot_id, bot_username, bot_token
-								""",
-								bot_category,
-								int(bot_group_id),
-								int(app_now().timestamp()),
-								bot_id,
-								previous_group_id,
-								token,
-							)
-
-						if claimed is None:
-							# 其他实例可能已经抢占，继续检查下一个候选者。
-							continue
-
-						if claimed:
-							successor = {
-								"bot": result["bot"],
-								"properties": {
-									"bot_id": free_row["bot_id"],
-									"bot_token": token,
-									"bot_username": name,
-									"source": "runway_successor",
-									"previous_group_id": bot_group_id,
-								},
-							}
-							break
-						break
+			successor = {
+				"bot": result["bot"],
+				"properties": {
+					"bot_id": claimed["bot_id"],
+					"bot_token": token,
+					"bot_username": name,
+					"source": "runway_successor",
+					"previous_group_id": bot_group_id,
+				},
+			}
+			break
 		if successor:
 			try:
 				await _telegram_call_with_retry(

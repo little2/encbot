@@ -7,7 +7,7 @@ class RecoveryLog:
         self.steps = steps if steps is not None else []
         self.save = save
 
-    async def add(self, method, result=None):
+    async def add(self, method, result=None) -> str:
         if isinstance(result, BaseException):
             detail = str(getattr(result, "message", None) or result).strip()
             result = f"{type(result).__name__} ({detail})" if detail else type(result).__name__
@@ -19,6 +19,7 @@ class RecoveryLog:
                 await self.save(step)
             except Exception as exc:
                 print(f"[TAKEOFF] 無法保存取件紀錄 ({type(exc).__name__})", flush=True)
+        return step
 
     def print_failure(self, key, reason=None, *, uncertain=False):
         history = " → ".join(self.steps) or "無已保存的取件紀錄"

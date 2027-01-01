@@ -1826,7 +1826,8 @@ async def _request_stock_backup(userbot, job, report, *, attempts=None):
 							await attempts.add("機庫上傳紀錄查無回執")
 						return location
 		except Exception as exc:
-			await attempts.add("機庫取件失敗", exc)
+			failure = await attempts.add(f"機庫 {stock_bot_name or 'STOCK_BOT'} 取件失敗", exc)
+			print(f"[STOCK_BACKUP] request failed: {failure}", flush=True)
 			if isinstance(exc, TelegramUnauthorizedError):
 				await _replace_unavailable_stock_bot(token.strip())
 
@@ -1837,12 +1838,7 @@ async def _request_stock_backup(userbot, job, report, *, attempts=None):
 						message_text=bot_text,
 					),
 				)
-
-
-				print("[STOCK_BACKUP] stock bot token is invalid or unauthorized", flush=True)
 				continue
-			else:
-				print(f"[STOCK_BACKUP] request failed: {type(exc).__name__}", flush=True)
 		return None
 
 
@@ -2112,19 +2108,27 @@ async def _resume_userbot_delivery(userbot, row):
 			await attempts.add("查詢備份回執")
 		elif row["deadline"] <= int(app_now().timestamp()):
 			reason = "已取得備份位置，但申請已到期"
+		elif row["runway_id"] == bot.id:
+			await deliver(bot)
 		else:
-			if row["runway_id"] == bot.id:
-				await deliver(bot)
+			runway_id = row["runway_id"]
+			await attempts.add(f"從 managed_bots 查詢原跑道 {runway_id} 的機器人設定")
+			async with database_stores._database.transaction() as conn:
+				managed_runway = await conn.fetchrow("""
+					SELECT bot_token FROM managed_bots
+					WHERE bot_id = $1 AND bot_status = 'used'
+					  AND bot_category IN ('runway', 'vip_runway')
+				""", runway_id)
+			if managed_runway is None:
+				reason = f"managed_bots 查無狀態為 used 的原跑道 {runway_id}"
 			else:
-				await attempts.add(f"查詢原跑道 {row['runway_id']} 的機器人設定")
-				async with database_stores._database.transaction() as conn:
-					user = await conn.fetchrow("SELECT bot_token FROM user_info WHERE user_id=$1", row["receiver_id"])
-				token = str(user["bot_token"] or "").strip() if user else ""
-				if token and token.partition(":")[0] == str(row["runway_id"]):
+				token = str(managed_runway["bot_token"] or "").strip()
+				token_id, _, secret = token.partition(":")
+				if token_id == str(runway_id) and secret:
 					async with SEND_BOT_CACHE.use(token) as runway:
 						await deliver(runway)
 				else:
-					reason = "找不到符合原跑道的機器人憑證"
+					reason = f"managed_bots 的憑證缺失或與原跑道 {runway_id} 不符"
 	except Exception as exc:
 		await attempts.add("背景取件或送達中斷", exc)
 		print(f"[USERBOT_DELIVERY] {key}: {exc}", flush=True)

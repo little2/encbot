@@ -99,6 +99,51 @@ class RecoveryProgressTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('等待送达确认', text)
                 self.assertNotIn('✅ 班机调度结束', text)
 
+    async def test_background_delivery_uses_the_original_managed_runway(self):
+        store = self.stores.received_media
+        opened = []
+
+        @asynccontextmanager
+        async def use(token):
+            opened.append(token)
+            yield SimpleNamespace(id=int(token.partition(":")[0]))
+
+        self.ns.update(database_stores=self.stores, SEND_BOT_CACHE=SimpleNamespace(use=use))
+        resume = load("_resume_userbot_delivery", self.ns)
+        for runway_id, category, status, token, expected in (
+            (201, "runway", "used", "201:rotated", "sent"),
+            (202, "vip_runway", "used", "202:current", "sent"),
+            (203, "runway", "frozen", "203:old", "failed"),
+            (204, "stock", "used", "204:stock", "failed"),
+            (205, "runway", "used", "201:other-runway", "failed"),
+            (206, "runway", "used", "", "failed"),
+            (207, None, None, None, "failed"),
+        ):
+            with self.subTest(runway_id=runway_id):
+                key = f"flight-{runway_id}.1"
+                job = await store.reserve_backup(33, 44, dict(
+                    file_unique_id=key, file_id="file", file_type="video",
+                    _delivery=dict(id=key, runway_id=runway_id, receiver_id=7, minutes=5, deadline=253402214400),
+                ))
+                await store.complete_backup(job, 55, runway_id)
+                if category is not None:
+                    async with self.stores._database.transaction(write=True) as conn:
+                        await conn.execute("""INSERT INTO managed_bots
+                            (bot_id, bot_token, bot_username, bot_category, bot_status, created_at, updated_at)
+                            VALUES ($1,$2,'testbot',$3,$4,1,1)""", runway_id, token, category, status)
+                opened.clear()
+                self.ns["_send_media_with_bot"].reset_mock()
+                await resume(SimpleNamespace(), await store.next_delivery(33, 44))
+                async with self.stores._database.transaction() as conn:
+                    result = await conn.fetchrow("SELECT status FROM userbot_delivery WHERE delivery_id=$1", key)
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(opened, [token] if expected == "sent" else [])
+                if expected == "sent":
+                    self.ns["_send_media_with_bot"].assert_awaited_once_with(
+                        SimpleNamespace(id=runway_id), "video", "file", 7, False, False)
+                else:
+                    self.ns["_send_media_with_bot"].assert_not_awaited()
+
     async def test_progress_survives_database_reopen(self):
         await self.stores.received_media.record_recovery_progress('restart.1', 7, 99, 1, 'uncertain')
         await self.stores.close()

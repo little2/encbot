@@ -5,7 +5,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import ANY, AsyncMock, patch
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendDocument
 from utils.airport_recovery_log import RecoveryLog
 
 
@@ -69,10 +71,16 @@ class AirportStockBackupTests(unittest.IsolatedAsyncioTestCase):
         self.ns["_replace_unavailable_stock_bot"].assert_awaited_once_with("202:test")
 
     async def test_other_stock_errors_do_not_ban_token(self):
-        self.send.side_effect = Rejected()
-        result = await self.ns["_request_stock_backup"](self.userbot, self.job, AsyncMock())
+        self.send.side_effect = TelegramBadRequest(
+            method=SendDocument(chat_id=55, document="old"), message="Bad Request: chat not found",
+        )
+        attempts = RecoveryLog()
+        with patch("builtins.print") as output:
+            result = await self.ns["_request_stock_backup"](self.userbot, self.job, AsyncMock(), attempts=attempts)
         self.assertIsNone(result)
         self.ns["_replace_unavailable_stock_bot"].assert_not_awaited()
+        self.assertIn("TelegramBadRequest (Bad Request: chat not found)", attempts.steps[-1])
+        output.assert_called_once_with(f"[STOCK_BACKUP] request failed: {attempts.steps[-1]}", flush=True)
 
     async def test_replacement_stock_bot_retries_current_backup(self):
         replacement = SimpleNamespace(id=303)

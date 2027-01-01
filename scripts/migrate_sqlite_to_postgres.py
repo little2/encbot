@@ -49,7 +49,7 @@ USERBOT_TABLES = {
                          "receiver_id", "file_unique_id", "file_type", "no_forward", "if_spoiler",
                          "flash_seconds", "minutes", "deadline", "status", "updated_at", "attempt_history"),
     "userbot_backup_job": ("tower_id", "userbot_id", "file_unique_id", "file_id", "file_type",
-                           "receipt_tag", "required", "first_attempt", "retry_at"),
+                           "receipt_tag", "required", "first_attempt", "retry_at", "factory_retry"),
     "userbot_media_copy": ("userbot_id", "file_unique_id", "chat_id", "message_id", "receipt_tag"),
 }
 ALL_AIRPORT_TABLES = {**AIRPORT_TABLES, **USERBOT_TABLES}
@@ -76,6 +76,7 @@ NULLABLE_COLUMNS = {
 # Defaults apply only to absent legacy columns; existing NULL/empty values are preserved.
 LEGACY_DEFAULTS = {
     "userbot_delivery": {"attempt_history": ""},
+    "userbot_backup_job": {"factory_retry": 0},
     "user_expire": {"group_message_timestamp": 0, "subscription_status": 0},
     "user_blacklist": {"expires_at": 0},
     "batch": {"batch_content": None, "tag": None, "uploader_user_id": 0,
@@ -260,8 +261,8 @@ async def read_postgres(conn, schema, *, app="taohua", selected_tables=None):
             tables[table] = ()
             continue
         types = {row["column_name"]: row["udt_name"] for row in metadata}
-        legacy_history = table == "userbot_delivery" and "attempt_history" not in types
-        required = [name for name in columns if not (legacy_history and name == "attempt_history")]
+        defaults = LEGACY_DEFAULTS.get(table, {}) if table in USERBOT_TABLES else {}
+        required = [name for name in columns if name in types or name not in defaults]
         if any(types.get(name) != ("text" if name in TEXT_COLUMNS[table] else "int8") for name in required):
             raise MigrationError(f"PostgreSQL {table} 的字段缺失或类型不符合 BIGINT/TEXT 要求")
         unique_indexes = await conn.fetch("""
@@ -287,9 +288,8 @@ async def read_postgres(conn, schema, *, app="taohua", selected_tables=None):
             )
         """, f'"{schema}"."{table}"'):
             raise MigrationError(f"PostgreSQL {table} 存在自定义外键或触发器，需单独评估迁移")
-        projection = ", ".join(f'"{name}"' for name in required)
-        if legacy_history:
-            projection += ", '' AS attempt_history"
+        projection = ", ".join(f'"{name}"' if name in types else
+                               f'{sql_literal(defaults[name])} AS "{name}"' for name in columns)
         rows = await conn.fetch(f'SELECT {projection} FROM "{schema}"."{table}"')
         tables[table] = validate_rows(table, rows)
     return Snapshot(tables), absent
@@ -370,6 +370,9 @@ async def migrate(source: Path, dsn: str, *, schema="public", mode="preview",
                         elif table == "userbot_delivery":
                             await conn.execute("""ALTER TABLE userbot_delivery
                                 ADD COLUMN IF NOT EXISTS attempt_history TEXT NOT NULL DEFAULT ''""")
+                        elif table == "userbot_backup_job":
+                            await conn.execute("""ALTER TABLE userbot_backup_job
+                                ADD COLUMN IF NOT EXISTS factory_retry BIGINT NOT NULL DEFAULT 0""")
                     names = ", ".join(f'"{schema}"."{table}"' for table in tables)
                     await conn.execute(f"LOCK TABLE {names} IN ACCESS EXCLUSIVE MODE")
                 target, absent = await read_target(conn)

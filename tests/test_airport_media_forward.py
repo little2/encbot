@@ -9,15 +9,19 @@ import unittest
 from unittest.mock import ANY, AsyncMock, call
 
 from tgfileid import TelegramFileId
+from utils.airport_album import AlbumRecovery
 from utils.backup_scheduler import BackupScheduler
 from utils.airport_recovery_log import RecoveryLog
+from utils.airport_factory import FactoryRecovery
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "main_airport.py"
 
 
 def load_function(name, namespace):
+    namespace.setdefault("AlbumRecovery", AlbumRecovery)
     namespace.setdefault("RecoveryLog", RecoveryLog)
+    namespace.setdefault("FactoryRecovery", FactoryRecovery)
     if name in {"_request_x_man", "_forward_userbot_media"}:
         namespace.setdefault("RUNWAY_POLL_LOCKS", {})
         namespace.setdefault("nullcontext", nullcontext)
@@ -49,6 +53,68 @@ def load_function(name, namespace):
 
 
 class AirportMediaForwardTests(unittest.TestCase):
+    def test_document_album_recovers_without_probing_by_sending(self):
+        from aiogram.types import InputMediaDocument
+
+        class Rejected(Exception):
+            pass
+
+        async def run(*, indexed, replacement, size=3, reject_again=False):
+            error = Rejected('failed to send message #2: Wrong file identifier/HTTP URL specified'
+                             if indexed else 'MEDIA_FILE_INVALID')
+            expected = ["a", "recovered", "c"][:size]
+            if not replacement or reject_again:
+                expected.remove("recovered")
+            responses = [error]
+            if reject_again:
+                responses.append(error)
+            if len(expected) > 1:
+                responses.append(expected)
+
+            async def check_file(file_id):
+                if file_id == "b":
+                    raise Rejected("wrong file_id")
+                if file_id == "c":
+                    raise Rejected("file is too big")
+                return SimpleNamespace(file_id=file_id)
+
+            runway = SimpleNamespace(id=77, send_media_group=AsyncMock(side_effect=responses),
+                                     get_file=AsyncMock(side_effect=check_file))
+            single = AsyncMock(return_value="a")
+            request = AsyncMock(return_value=replacement)
+            ns = dict(Any=object, Message=object, Bot=object, TelegramBadRequest=Rejected,
+                      _normalize_receiver_chat_id=lambda *args, **kwargs: 123,
+                      bot=SimpleNamespace(send_message=AsyncMock()), ENCODED_FORWARD_SEND_LOCK=asyncio.Lock(),
+                      os=SimpleNamespace(getenv=lambda *args: "false"), _request_x_man=request,
+                      _send_media_with_bot=single, InputMediaDocument=InputMediaDocument)
+            for name in ("_is_invalid_media_reference_error", "_album_kind", "_build_input_media",
+                         "_send_all_media_with_bot"):
+                load_function(name, ns)
+            items = [dict(file_type="document", file_id=letter, file_unique_id="uid-" + letter)
+                     for letter in "abc"[:size]]
+            sent, skipped = await ns["_send_all_media_with_bot"](
+                SimpleNamespace(from_user=None), dict(items=items, no_forward=True), 123, runway)
+            self.assertEqual(sent, expected)
+            self.assertEqual([item["_item_index"] for item in skipped], [] if len(expected) == size else [2])
+            self.assertEqual(request.await_count, 1)
+            self.assertEqual(request.await_args.args, ("uid-b", runway))
+            self.assertEqual(runway.send_media_group.await_count, len(responses))
+            for invocation in runway.send_media_group.await_args_list:
+                self.assertTrue(invocation.kwargs["protect_content"])
+                self.assertTrue(all(isinstance(x, InputMediaDocument) for x in invocation.kwargs["media"]))
+            if len(expected) > 1:
+                single.assert_not_awaited()
+                self.assertEqual([x.media for x in runway.send_media_group.await_args.kwargs["media"]], expected)
+            else:
+                single.assert_awaited_once_with(runway, "document", "a", 123, True, False)
+            self.assertEqual(items[1]["file_id"], "b")
+
+        asyncio.run(run(indexed=True, replacement="recovered"))
+        asyncio.run(run(indexed=False, replacement="recovered"))
+        asyncio.run(run(indexed=True, replacement=None))
+        asyncio.run(run(indexed=True, replacement="recovered", reject_again=True))
+        asyncio.run(run(indexed=True, replacement=None, size=2))
+
     def test_final_group_failure_does_not_return_empty_success(self):
         send = AsyncMock(side_effect=ConnectionError("offline"))
         ns = dict(Any=object, Message=object, Bot=object, _send_media_with_bot=send,
@@ -125,7 +191,7 @@ class AirportMediaForwardTests(unittest.TestCase):
             self.assertEqual(send.await_count, 0 if restarted or receipt_mode == "db" else 1 + expected_x)
             self.assertEqual(request_x.await_count, expected_x)
             if expected_x:
-                request_x.assert_awaited_once_with("unique", ns["bot"], report_progress=ANY, attempts=ANY)
+                request_x.assert_awaited_once_with("unique", ns["bot"], report_progress=ANY, attempts=ANY, recovery=None)
             if receipt_mode in {"history", "unknown"}:
                 history.assert_awaited_once_with(101, "tower", "nonce", None, 10)
             if result:
@@ -148,7 +214,7 @@ class AirportMediaForwardTests(unittest.TestCase):
                                        uid=uid, file_id="file-" + uid)
             wrong, right = reply("other"), reply("wanted")
             receipt = asyncio.get_running_loop().create_future()
-            ns = dict(asyncio=asyncio, Bot=object, Message=object, X_MAN_PENDING_REPLY=receipt,
+            ns = dict(asyncio=asyncio, Bot=object, Message=object, bot=SimpleNamespace(), X_MAN_PENDING_REPLY=receipt,
                       X_MAN_PENDING_FILE_UNIQUE_ID="wanted", X_MAN_PENDING_REQUEST_MESSAGE_ID=10,
                       X_MAN_REPLY_TIMEOUT_SECONDS=1, SharedConfig={"x_man_bot_id": 88},
                       _extract_media_info=lambda m: ("video", m.file_id), _extract_media_unique_id=lambda m: m.uid)
@@ -246,7 +312,7 @@ class AirportMediaForwardTests(unittest.TestCase):
             send_media = AsyncMock(side_effect=responses)
             lock = asyncio.Lock()
 
-            async def request(*args, report_progress, attempts):
+            async def request(*args, report_progress, attempts, recovery):
                 self.assertFalse(lock.locked())
                 return recovery_result
 
@@ -413,18 +479,18 @@ class AirportMediaForwardTests(unittest.TestCase):
                 user_e, bot_d,
             )
             edits = [args.args[0] for args in notice.edit_text.await_args_list]
-            self.assertTrue(any("停机坪查找班机" in text for text in edits))
+            self.assertTrue(any("调度停机坪班机" in text for text in edits))
             if storage_state == "stored":
                 self.assertTrue(any("检查备用班机" in text for text in edits))
             else:
                 self.assertTrue(any("申请塔台支援" in text for text in edits))
                 if not b_has_file:
-                    self.assertTrue(any("申请班机恢复" in text for text in edits))
+                    self.assertTrue(any("联系制造厂" in text for text in edits))
             self.assertIn("班机调度结束", edits[-1])
             if b_has_file or storage_state == "stored":
                 request_x.assert_not_awaited()
             else:
-                request_x.assert_awaited_once_with(unique_id, bot_b, report_progress=ANY, attempts=ANY)
+                request_x.assert_awaited_once_with(unique_id, bot_b, report_progress=ANY, attempts=ANY, recovery=ANY)
             if storage_state == "stored":
                 self.assertEqual(uploads, [])
                 forward.assert_awaited_once_with(
@@ -487,11 +553,11 @@ class AirportMediaForwardTests(unittest.TestCase):
                 self.assertEqual(file_id, "recovered-1")
                 return delivered
 
-            async def request(unique_id, active_bot, *, report_progress, attempts):
+            async def request(unique_id, active_bot, *, report_progress, attempts, recovery):
                 self.assertIs(active_bot, sending_bot)
                 if not edit_fails:
                     text = notice.edit_text.await_args.args[0]
-                    self.assertIn("正在向 X-MAN 索取媒体", text)
+                    self.assertIn("申请班机恢复", text)
                 return "recovered-1" if unique_id == "unique-bad-1" else None
 
             namespace = {
@@ -505,6 +571,7 @@ class AirportMediaForwardTests(unittest.TestCase):
                 "os": SimpleNamespace(getenv=lambda *args: "false"),
                 "BACKUP_FORWARD_SEND_LOCK": asyncio.Lock(),
                 "TelegramFileId": SimpleNamespace(
+                    sending_type=TelegramFileId.sending_type,
                     file_id_to_unique_id=lambda value: f"unique-{value}",
                 ),
                 "_request_x_man": request,
@@ -529,11 +596,11 @@ class AirportMediaForwardTests(unittest.TestCase):
                 self.assertEqual(skipped, [{**items[1], "_item_index": 2}])
             main_bot.send_message.assert_awaited_once()
             edits = [args.args[0] for args in notice.edit_text.await_args_list]
-            self.assertTrue(any("第 1/2 个资源" in text for text in edits))
+            self.assertTrue(any("第 1/2 班" in text for text in edits))
             if interrupt:
-                self.assertIn("发送中断，恢复处理未完成", edits[-1])
+                self.assertIn("班机调度中断", edits[-1])
             else:
-                self.assertTrue(any("第 2/2 个资源" in text for text in edits))
+                self.assertTrue(any("第 2/2 班" in text for text in edits))
                 self.assertIn("班机调度结束", edits[-1])
                 self.assertIn("已恢复并送达：1 班；暂未恢复：1 班", edits[-1])
             self.assertNotIn("请稍候", edits[-1])

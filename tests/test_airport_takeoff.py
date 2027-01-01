@@ -46,14 +46,14 @@ class AirportTakeoffTests(unittest.IsolatedAsyncioTestCase):
             "extract_encode": AsyncMock(return_value={"ok": True, "sent_media_messages": [object()]}),
             "_get_first_takeoff_batch_id": AsyncMock(return_value=None),
             "_increment_takeoff_count": AsyncMock(return_value=1),
-            "bot": SimpleNamespace(send_message=AsyncMock()), "bot_name": "testbot",
+            "bot": SimpleNamespace(send_message=AsyncMock()), "BOT_NAME": "testbot",
             "FormatUtils": SimpleNamespace(
                 format_timestamp_utc8=str,
                 minutes_to_day_hour=lambda minutes: (str(minutes), minutes // 10),
                 format_duration=str,
             ),
             "_ceil_div": lambda value, divisor: (value + divisor - 1) // divisor,
-            "_extract_takeoff_code": lambda message: "code",
+            "_extract_takeoff_code": lambda message: None if getattr(message, "text", None) else "code",
             "re": re,
             "ENCODER_CONTENT_INPUT_STATE": {},
             "AIRPORT_EXTRA_CODE_MAINTENANCE": False,
@@ -150,6 +150,19 @@ class AirportTakeoffTests(unittest.IsolatedAsyncioTestCase):
         self.ns["extract_encode"].return_value = {"ok": True, "sent_media_messages": []}
         self.assertFalse((await self.fly())["ok"])
         self.cache.refund_minutes.assert_awaited_once_with(123, 10)
+
+    async def test_factory_retry_uses_original_charge_and_counts_settled_refunds_once(self):
+        self.parsed["items"] = [{} for _ in range(9)]
+        for sent_count in (9, 6):
+            with self.subTest(sent_count=sent_count):
+                self.cache.consume_minutes.reset_mock()
+                self.ns["extract_encode"].return_value = {
+                    "ok": True, "sent_media_messages": [object()] * sent_count, "refunded_count": 9 - sent_count,
+                }
+                self.assertTrue((await self.fly())["ok"])
+                self.cache.consume_minutes.assert_awaited_once_with(123, 90)
+                self.cache.refund_minutes.assert_not_awaited()
+                self.assertIn(f"获取 {sent_count} 个资源成功", self.ns["bot"].send_message.await_args.kwargs["text"])
 
     def private_message(self):
         return SimpleNamespace(

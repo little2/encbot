@@ -6,12 +6,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, call
 from utils.airport_recovery_log import RecoveryLog
+from utils.airport_factory import FactoryRecovery
 
 SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 
 
 def load(name, ns):
     ns.setdefault("RecoveryLog", RecoveryLog)
+    ns.setdefault("FactoryRecovery", FactoryRecovery)
     if name == '_request_x_man':
         ns.update(nullcontext=nullcontext, RUNWAY_POLL_LOCKS={})
         helper = next(n for n in ast.parse(SOURCE.read_text()).body
@@ -56,7 +58,7 @@ class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
                 await receive(target)
             return SimpleNamespace(message_id=100)
         active.send_message.side_effect = send
-        async def poll(active_bot, request_id, uid, target):
+        async def poll(active_bot, request_id, uid, target, *, recovery):
             return await receive(target, request_id)
         ns['_wait_for_x_man_reply_with_bot'] = poll
         if backfill_error:
@@ -119,7 +121,8 @@ class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_late_reply_from_previous_target_is_ignored(self):
         future = asyncio.get_running_loop().create_future()
-        ns = dict(Message=object, X_MAN_PENDING_BOT_ID=11, X_MAN_PENDING_REPLY=future)
+        ns = dict(Message=object, X_MAN_PENDING_BOT_ID=11, X_MAN_PENDING_REPLY=future,
+                  bot=SimpleNamespace(), _get_x_man_reply_file_id=lambda message, uid: message.file_id)
         handler = load('on_x_man_reply', ns)
         await handler(SimpleNamespace(from_user=SimpleNamespace(id=22)))
         self.assertFalse(future.done())
@@ -140,6 +143,33 @@ class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
         poll = load('_wait_for_x_man_reply_with_bot', ns)
         self.assertEqual(await poll(active, 100, 'uid', 22), 'file')
         self.assertEqual(ns['X_MAN_REPLY_MESSAGE_ID'], 22)
+
+    async def test_poll_saves_only_valid_late_media_for_the_matching_request(self):
+        def reply(sender, request_id, uid, media_uid, file_id):
+            return SimpleNamespace(from_user=SimpleNamespace(id=sender), message_id=300,
+                                   reply_to_message=SimpleNamespace(message_id=request_id, text=uid),
+                                   media_uid=media_uid, file_id=file_id)
+
+        messages = [
+            reply(11, 10, "first", "first", "other factory"),
+            reply(22, 9, "first", "first", "wrong request"),
+            reply(22, 10, "first", "wrong", "wrong attachment"),
+            reply(22, 10, "first", "first", "late media"),
+            reply(11, 20, "second", "second", "current media"),
+        ]
+        runway = SimpleNamespace(get_updates=AsyncMock(return_value=[
+            SimpleNamespace(update_id=index, message=message) for index, message in enumerate(messages)
+        ]))
+        first = FactoryRecovery()
+        first.watch(runway, 22, 10, "first")
+        ns = dict(asyncio=asyncio, Bot=object, X_MAN_REPLY_TIMEOUT_SECONDS=1,
+                  _get_x_man_reply_file_id=lambda msg, uid: msg.file_id if msg.media_uid == uid else None)
+        load("_runway_messages", ns)
+        poll = load("_wait_for_x_man_reply_with_bot", ns)
+        self.assertEqual(await poll(runway, 20, "second", 11), "current media")
+        self.assertEqual(first.late_file_id, "late media")
+        first.close()
+        self.assertFalse(runway._airport_late_requests)
 
     async def test_filter_accepts_both_configured_targets(self):
         ns = dict(BaseFilter=object, Message=object,

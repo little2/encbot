@@ -76,8 +76,11 @@ class ReceivedMediaStore(Protocol):
     async def reserve_backup(self, tower_id: int, userbot_id: int, item: dict | None = None,
                              *, prefer_user_deliveries: bool = True) -> dict | None: ...
     async def begin_backup_send(self, job: dict) -> bool: ...
+    async def defer_factory_retry(self, job: dict) -> bool: ...
+    async def renew_factory_retry(self, job: dict) -> bool: ...
     async def next_delivery(self, tower_id: int, userbot_id: int) -> dict | None: ...
     async def claim_delivery(self, key: str) -> bool: ...
+    async def update_album_deliveries(self, keys: list[str], expected: str, target: str) -> set[str]: ...
     async def settle_delivery(self, key: str, outcome: str, expected: str) -> bool: ...
     async def append_recovery_attempt(self, step: str, *, delivery_id: str | None = None,
                                       receipt_tag: str | None = None) -> None: ...
@@ -86,7 +89,7 @@ class ReceivedMediaStore(Protocol):
     async def get_recovery_progress(self, key: str) -> dict | None: ...
     async def complete_backup(self, job: dict, chat_id: int, message_id: int) -> None: ...
     async def find_backup_receipt(self, tower_id: int, userbot_id: int, caption: str, sticker_uid: str) -> dict | None: ...
-    async def release_rejected_backup(self, job: dict) -> None: ...
+    async def release_rejected_backup(self, job: dict) -> bool: ...
     async def get_backup_receipt(self, tag: str) -> tuple[int, int] | None: ...
     async def save_backup_file(self, tag: str, file_id: str) -> None: ...
     async def get_backup_locations(self, file_unique_id: str, userbot_id: int) -> list[tuple[int, int]]: ...
@@ -604,12 +607,13 @@ class _ReceivedMediaStore:
                         INSERT INTO userbot_delivery (delivery_id, tower_id, userbot_id, receipt_tag,
                             runway_id, receiver_id, file_unique_id, file_type, no_forward, if_spoiler,
                             flash_seconds, minutes, deadline, status, updated_at, attempt_history)
-                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'waiting',$14,$15)
+                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
                         ON CONFLICT(delivery_id) DO NOTHING
                     """, delivery["id"], tower_id, userbot_id, row["receipt_tag"], delivery["runway_id"],
                          delivery["receiver_id"], item["file_unique_id"], item["file_type"],
                          int(bool(item.get("no_forward"))), int(bool(item.get("if_spoiler"))),
-                         int(item.get("flash_seconds", 0)), delivery["minutes"], delivery["deadline"], now,
+                         int(item.get("flash_seconds", 0)), delivery["minutes"], delivery["deadline"],
+                         "album" if delivery.get("album") else "waiting", now,
                          delivery.get("attempt_history", ""))
                 if row["retry_at"] > now:
                     return {**dict(row), "since": row["first_attempt"], "lookup_only": True}
@@ -639,12 +643,37 @@ class _ReceivedMediaStore:
                     return {**dict(row), "since": row["first_attempt"], "lookup_only": True}
                 return None
             return {**dict(row), "since": row["first_attempt"] or now, "retry_at": now + 300,
-                    "lookup_only": bool(item is None and not row["required"] and row["first_attempt"])}
+                    "lookup_only": bool(item is None and not row["required"] and row["first_attempt"]
+                                        and not row["factory_retry"])}
+
+    async def defer_factory_retry(self, job):
+        # Keep the original delivery, debit and receipt tag live. If the process
+        # stops before the second pass the backup worker can resume this job.
+        async with self.database.transaction(write=True) as conn:
+            row = await conn.fetchrow("""
+                UPDATE userbot_backup_job SET factory_retry=1, retry_at=$1
+                WHERE receipt_tag=$2 AND retry_at=$3 AND factory_retry=0 RETURNING retry_at
+            """, int(time.time()) + 300, job["receipt_tag"], job["retry_at"])
+        if row:
+            job.update(factory_retry=1, retry_at=row["retry_at"])
+        return bool(row)
+
+    async def renew_factory_retry(self, job):
+        # Only the current lease owner may make the extra factory request.
+        async with self.database.transaction(write=True) as conn:
+            row = await conn.fetchrow("""
+                UPDATE userbot_backup_job SET retry_at=$1
+                WHERE receipt_tag=$2 AND retry_at=$3 AND factory_retry=1 RETURNING retry_at
+            """, max(int(time.time()) + 300, job["retry_at"] + 1), job["receipt_tag"], job["retry_at"])
+        if row:
+            job["retry_at"] = row["retry_at"]
+        return bool(row)
 
     async def begin_backup_send(self, job):
         async with self.database.transaction(write=True) as conn:
             row = await conn.fetchrow("""
-                UPDATE userbot_backup_job SET first_attempt=CASE WHEN first_attempt=0 THEN $1 ELSE first_attempt END
+                UPDATE userbot_backup_job SET first_attempt=CASE WHEN first_attempt=0 THEN $1 ELSE first_attempt END,
+                    factory_retry=0
                 WHERE receipt_tag=$2 AND retry_at=$3 RETURNING first_attempt
             """, int(time.time()), job["receipt_tag"], job["retry_at"])
             if row:
@@ -660,10 +689,36 @@ class _ReceivedMediaStore:
                 LEFT JOIN userbot_backup_job j ON j.receipt_tag=d.receipt_tag
                 WHERE d.tower_id=$1 AND d.userbot_id=$2 AND (
                     (d.status='waiting' AND (c.chat_id IS NOT NULL OR d.deadline <= $3 OR j.receipt_tag IS NULL))
+                    OR (d.status='album' AND d.updated_at <= $4)
                     OR (d.status='sending' AND d.updated_at <= $4))
                 ORDER BY d.updated_at, d.delivery_id LIMIT 1
             """, tower_id, userbot_id, now, now - 300)
-            return dict(row) if row else None
+        if row and row["status"] == "album":
+            # The foreground process may have stopped while preparing a group.
+            # Recheck the lease in case it was renewed since the SELECT.
+            async with self.database.transaction(write=True) as conn:
+                await conn.execute("""
+                    UPDATE userbot_delivery SET status='waiting', updated_at=$1
+                    WHERE delivery_id=$2 AND status='album' AND updated_at <= $3
+                """, now, row["delivery_id"], now - 300)
+            return None
+        return dict(row) if row else None
+
+    async def update_album_deliveries(self, keys, expected, target):
+        """Hold a group during recovery and claim only live items for the actual send."""
+        if not keys:
+            return set()
+        if (expected, target) not in {("album", "album"), ("album", "sending"),
+                                      ("sending", "album"), ("album", "waiting")}:
+            raise ValueError("Invalid album delivery transition")
+        async with self.database.transaction(write=True) as conn:
+            rows = await conn.fetch(f"""
+                UPDATE userbot_delivery SET status=$1, updated_at=$2
+                WHERE status=$3 AND delivery_id IN ({_placeholders(4, len(keys))})
+                  AND ($1 != 'sending' OR deadline > $2)
+                RETURNING delivery_id
+            """, target, int(time.time()), expected, *keys)
+        return {row["delivery_id"] for row in rows}
 
     async def append_recovery_attempt(self, step, *, delivery_id=None, receipt_tag=None):
         column, key = ("delivery_id", delivery_id) if delivery_id is not None else ("receipt_tag", receipt_tag)
@@ -672,7 +727,7 @@ class _ReceivedMediaStore:
             # Keep each distinct observation once, in the order it first occurred.
             await conn.execute(f"""
                 UPDATE userbot_delivery SET attempt_history=attempt_history || $1
-                WHERE {column}=$2 AND status IN ('waiting','sending')
+                WHERE {column}=$2 AND status IN ('waiting','album','sending')
                   AND REPLACE($3 || attempt_history || $3, $1 || $3, '') = $3 || attempt_history || $3
             """, "\n" + step, key, "\n")
 
@@ -692,7 +747,7 @@ class _ReceivedMediaStore:
         async with self.database.transaction(write=True) as conn:
             row = await conn.fetchrow("""
                 UPDATE userbot_delivery SET status=$1, updated_at=$2
-                WHERE delivery_id=$3 AND status=$4 RETURNING receiver_id, minutes
+                WHERE delivery_id=$3 AND status=$4 RETURNING receiver_id, minutes, receipt_tag
             """, outcome, now, key, expected)
             if row and outcome != "sent":
                 await conn.execute("""
@@ -703,6 +758,13 @@ class _ReceivedMediaStore:
                 await conn.execute("""
                     UPDATE media_recovery_progress SET status=$1 WHERE recovery_id=$2
                 """, outcome, key)
+                # A newly discovered stored copy can satisfy a deferred request
+                # without another upload. Other waiters still own their job.
+                await conn.execute("""
+                    DELETE FROM userbot_backup_job
+                    WHERE receipt_tag=$1 AND required=0 AND factory_retry=1
+                      AND NOT EXISTS (SELECT 1 FROM userbot_delivery WHERE receipt_tag=$1 AND status IN ('waiting','album'))
+                """, row["receipt_tag"])
             return bool(row)
 
     async def record_recovery_progress(self, key, chat_id, message_id, total_items, outcome="pending"):
@@ -741,14 +803,18 @@ class _ReceivedMediaStore:
 
     async def release_rejected_backup(self, job):
         async with self.database.transaction(write=True) as conn:
+            owned = await conn.fetchrow("""
+                UPDATE userbot_backup_job SET first_attempt=0, factory_retry=0
+                WHERE receipt_tag=$1 AND retry_at=$2 RETURNING receipt_tag
+            """, job["receipt_tag"], job["retry_at"])
+            if not owned:
+                return False
             await conn.execute("""
-                UPDATE userbot_delivery SET deadline=$1 WHERE receipt_tag=$2 AND status='waiting'
+                UPDATE userbot_delivery SET deadline=$1 WHERE receipt_tag=$2 AND status IN ('waiting','album')
             """, int(time.time()), job["receipt_tag"])
             await conn.execute("DELETE FROM userbot_backup_job WHERE receipt_tag=$1 AND required=0",
                                job["receipt_tag"])
-            await conn.execute("""
-                UPDATE userbot_backup_job SET first_attempt=0 WHERE receipt_tag=$1 AND required=1
-            """, job["receipt_tag"])
+            return True
 
     async def get_backup_receipt(self, tag):
         async with self.database.transaction() as conn:
@@ -1174,6 +1240,7 @@ async def _initialize_airport_schema_on_connection(conn, backend):
             PRIMARY KEY(tower_id, userbot_id, file_unique_id)
         )
     """)
+    await _ensure_columns(conn, backend, "userbot_backup_job", {"factory_retry": "BIGINT NOT NULL DEFAULT 0"})
     await conn.execute("""
         CREATE TABLE IF NOT EXISTS userbot_media_copy (
             userbot_id BIGINT NOT NULL, file_unique_id TEXT NOT NULL,

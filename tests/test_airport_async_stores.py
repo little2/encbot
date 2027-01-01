@@ -41,6 +41,63 @@ def media(unique_id, message_id, *, file_id=None):
 
 
 class AirportStoreContract:
+    async def test_album_reservations_block_individual_delivery_until_released_or_stale(self):
+        store = self.stores.received_media
+        keys = ["album.1", "album.2"]
+        with patch("utils.airport_async_stores.time.time", return_value=NOW):
+            for i, key in enumerate(keys, 1):
+                item = media(key, i)
+                item["_delivery"] = dict(id=key, runway_id=33, receiver_id=7, minutes=5,
+                                         deadline=NOW + 3600, album=True)
+                job = await store.reserve_backup(33, 44, item)
+                await store.complete_backup(job, 33, i)
+            self.assertIsNone(await store.next_delivery(33, 44))
+            self.assertFalse(await store.claim_delivery(keys[0]))
+            self.assertEqual(await store.update_album_deliveries(keys, "album", "sending"), set(keys))
+            self.assertEqual(await store.update_album_deliveries(keys, "sending", "album"), set(keys))
+        with patch("utils.airport_async_stores.time.time", return_value=NOW + 120):
+            self.assertEqual(await store.update_album_deliveries(keys, "album", "album"), set(keys))
+        with patch("utils.airport_async_stores.time.time", return_value=NOW + 301):
+            self.assertIsNone(await store.next_delivery(33, 44))
+            self.assertEqual(await store.update_album_deliveries(keys[:1], "album", "sending"), {keys[0]})
+            self.assertTrue(await store.settle_delivery(keys[0], "sent", "sending"))
+        with patch("utils.airport_async_stores.time.time", return_value=NOW + 421):
+            # An interrupted group returns to the normal worker after lease expiry.
+            self.assertIsNone(await store.next_delivery(33, 44))
+            self.assertEqual((await store.next_delivery(33, 44))["delivery_id"], keys[1])
+            self.assertFalse(await store.update_album_deliveries(keys, "album", "sending"))
+            self.assertTrue(await store.claim_delivery(keys[1]))
+            self.assertTrue(await store.settle_delivery(keys[1], "sent", "sending"))
+            self.assertIsNone(await store.next_delivery(33, 44))
+
+    async def test_factory_retry_survives_lease_expiry_and_keeps_one_delivery(self):
+        store = self.stores.received_media
+        item = media("factory", 1)
+        item["_delivery"] = dict(id="request.1", runway_id=33, receiver_id=7,
+                                 minutes=5, deadline=NOW + 3600)
+        with patch("utils.airport_async_stores.time.time", return_value=NOW):
+            job = await store.reserve_backup(33, 44, item)
+            self.assertTrue(await store.begin_backup_send(job))
+            self.assertTrue(await store.defer_factory_retry(job))
+            self.assertIsNone(await store.next_delivery(33, 44))
+        with patch("utils.airport_async_stores.time.time", return_value=NOW + 120):
+            self.assertTrue(await store.renew_factory_retry(job))
+        with patch("utils.airport_async_stores.time.time", return_value=NOW + 301):
+            self.assertIsNone(await store.reserve_backup(33, 44))
+        with patch("utils.airport_async_stores.time.time", return_value=NOW + 421):
+            retry = await store.reserve_backup(33, 44)
+            self.assertEqual(retry["receipt_tag"], job["receipt_tag"])
+            self.assertTrue(retry["factory_retry"])
+            self.assertFalse(retry["lookup_only"])
+            self.assertFalse(await store.renew_factory_retry(job))
+            self.assertFalse(await store.release_rejected_backup(job))
+            self.assertIsNone(await store.next_delivery(33, 44))
+            self.assertTrue(await store.release_rejected_backup(retry))
+            row = await store.next_delivery(33, 44)
+            self.assertEqual(row["delivery_id"], "request.1")
+            self.assertTrue(await store.settle_delivery("request.1", "failed", "waiting"))
+            self.assertIsNone(await store.next_delivery(33, 44))
+
     async def test_waiting_user_backup_has_priority_and_background_can_get_a_turn(self):
         store = self.stores.received_media
         ordinary, requested = media("a-ordinary", 1), media("z-requested", 2)

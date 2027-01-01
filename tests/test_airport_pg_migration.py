@@ -83,11 +83,11 @@ class AirportMigrationSourceTests(unittest.TestCase):
         with closing(sqlite3.connect(self.source)) as conn, conn:
             for name in migration.USERBOT_TABLES:
                 conn.execute(migration.AIRPORT_DDL[name])
-            conn.execute("INSERT INTO userbot_backup_job VALUES (1,2,'uid','file','video','tag',1,11,99)")
+            conn.execute("INSERT INTO userbot_backup_job VALUES (1,2,'uid','file','video','tag',1,11,99,1)")
             conn.execute("INSERT INTO userbot_media_copy VALUES (2,'uid',1,20,'older')")
             conn.execute("INSERT INTO userbot_media_copy VALUES (2,'uid',1,21,'newer')")
         snapshot = self.snapshot()
-        self.assertEqual(snapshot.tables["userbot_backup_job"][0][-3:], (1, 11, 99))
+        self.assertEqual(snapshot.tables["userbot_backup_job"][0][-4:], (1, 11, 99, 1))
         self.assertEqual([row[3] for row in snapshot.tables["userbot_media_copy"]], [20, 21])
 
     def test_missing_required_airport_table_is_rejected(self):
@@ -102,6 +102,7 @@ class AirportMigrationSourceTests(unittest.TestCase):
                 conn.execute(migration.AIRPORT_DDL[table])
             conn.execute("""INSERT INTO userbot_delivery VALUES
                 ('request.1',1,2,'tag',3,4,'uid','video',0,0,0,5,99,'waiting',1,'history')""")
+            conn.execute("INSERT INTO userbot_backup_job VALUES (1,2,'uid','file','video','tag',1,11,99,1)")
             conn.execute("DROP INDEX idx_received_media_batch_id")
             for table, defaults in migration.LEGACY_DEFAULTS.items():
                 for column in defaults:
@@ -111,6 +112,7 @@ class AirportMigrationSourceTests(unittest.TestCase):
         self.assertEqual(snapshot.tables["received_media"][0][1], "")
         self.assertIsNone(snapshot.tables["received_media"][0][-1])
         self.assertEqual(snapshot.tables["userbot_delivery"][0][-1], "")
+        self.assertEqual(snapshot.tables["userbot_backup_job"][0][-1], 0)
 
     def test_invalid_status_duplicate_composite_key_and_bad_types_fail(self):
         snapshot = self.snapshot()

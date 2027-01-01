@@ -101,7 +101,7 @@ class BackupScopeTests(unittest.IsolatedAsyncioTestCase):
             delivered.set()
 
         async def timed_upload(coro, timeout):
-            self.assertEqual(timeout, 180)
+            self.assertEqual(timeout, 240)
             return await asyncio.wait_for(coro, timeout)
 
         self.ns['asyncio'] = SimpleNamespace(

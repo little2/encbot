@@ -12,14 +12,18 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from utils.airport_async_stores import create_airport_stores
+from utils.airport_album import AlbumRecovery
 from utils.backup_scheduler import BackupScheduler
 from utils.airport_recovery_log import RecoveryLog
+from utils.airport_factory import FactoryRecovery
 
 SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 
 
 def load(name, namespace):
+    namespace.setdefault("AlbumRecovery", AlbumRecovery)
     namespace.setdefault("RecoveryLog", RecoveryLog)
+    namespace.setdefault("FactoryRecovery", FactoryRecovery)
     node = next(n for n in ast.parse(SOURCE.read_text()).body
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
     node.decorator_list = []
@@ -157,6 +161,210 @@ class RecoveryProgressTests(unittest.IsolatedAsyncioTestCase):
         for use_backup in (False, True):
             with self.subTest(use_backup=use_backup):
                 await self.check_failed_item(use_backup)
+
+    async def test_retry_only_timeouts_after_first_pass(self):
+        await self.run_factory_batch(retry_succeeds=True)
+
+    async def test_retry_failure_refunds_only_once(self):
+        await self.run_factory_batch(retry_succeeds=False)
+
+    async def test_recovered_album_short_receipt_does_not_replay_or_double_refund(self):
+        await self.run_factory_batch(retry_succeeds=True, short_receipt=True)
+
+    async def test_direct_runway_retries_timeout_but_not_explicit_miss(self):
+        runway = SimpleNamespace(id=77, send_message=AsyncMock(side_effect=[
+            SimpleNamespace(message_id=i) for i in range(1, 4)
+        ]))
+        self.bot.send_message.return_value = SimpleNamespace(edit_text=AsyncMock())
+        self.ns.update(
+            Message=object, Any=object, Bot=object, os=os,
+            TelegramFileId=SimpleNamespace(sending_type=lambda kind, file_id: kind),
+            _normalize_receiver_chat_id=lambda receiver, **kwargs: receiver,
+            BACKUP_JOB_SCHEDULER=BackupScheduler(), SharedConfig={"x_man_bot_id": 11},
+            X_MAN_REQUEST_LOCK=asyncio.Lock(), X_MAN_REPLY_TIMEOUT_SECONDS=1,
+            _runway_poll_lock=lambda active: asyncio.Lock(),
+            _wait_for_x_man_reply_with_bot=AsyncMock(side_effect=[TimeoutError(), None, "replacement"]),
+        )
+        load("_request_x_man", self.ns)
+        send = load("_send_all_media_with_bot", self.ns)
+        data = dict(items=[dict(file_type="video", file_unique_id=uid) for uid in ("slow", "missing")])
+        output = StringIO()
+        with redirect_stdout(output), patch.dict(os.environ, USERBOT_ENABLED="false"):
+            sent, skipped = await send(SimpleNamespace(from_user=None), data, 7, runway)
+        self.assertEqual([call.args[1] for call in runway.send_message.await_args_list], ["slow", "missing", "slow"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual([item["_item_index"] for item in skipped], [2])
+        self.ns["_send_media_with_bot"].assert_awaited_once_with(runway, "video", "replacement", 7, False, False)
+        self.assertEqual(output.getvalue().count("[TAKEOFF] 資源取得失敗"), 1)
+        self.assertFalse(runway._airport_late_requests)
+
+    async def test_restarted_worker_can_finish_deferred_retry(self):
+        store = self.stores.received_media
+        item = dict(file_type="video", file_id="old", file_unique_id="uid",
+                    _delivery=dict(id="restart.1", runway_id=33, receiver_id=7, minutes=5, deadline=253402214400))
+        job = await store.reserve_backup(33, 44, item)
+        self.assertTrue(await store.begin_backup_send(job))
+        self.assertTrue(await store.defer_factory_retry(job))
+        await self.stores.close()
+        self.stores = await create_airport_stores(backend="sqlite", sqlite_path=self.path)
+        self.addAsyncCleanup(self.stores.close)
+        store = self.stores.received_media
+        with patch("utils.airport_async_stores.time.time", return_value=job["retry_at"] + 1):
+            retry = await store.reserve_backup(33, 44)
+
+        receipt = asyncio.get_running_loop().create_future()
+
+        @asynccontextmanager
+        async def observe(*args):
+            yield receipt
+
+        async def send(active, kind, file_id, *args, **kwargs):
+            self.assertEqual(file_id, "replacement")
+            receipt.set_result((33, 120))
+            return SimpleNamespace(uid="uid")
+
+        userbot = SimpleNamespace(observe_bot_upload=observe, find_bot_upload=AsyncMock(return_value=None))
+        self.ns.update(received_media_store=store, BOT_NAME="tower", _request_x_man=AsyncMock(return_value="replacement"),
+                       _send_media_with_bot=send, _extract_media_unique_id=lambda message: message.uid)
+        upload = load("_upload_userbot_backup", self.ns)
+        self.assertEqual(await upload(userbot, retry, AsyncMock()), (33, 120))
+        self.ns["_request_x_man"].assert_awaited_once()
+        row = await store.next_delivery(33, 44)
+        self.assertEqual((row["delivery_id"], row["message_id"]), ("restart.1", 120))
+        self.ns["_send_media_with_bot"] = AsyncMock(return_value=SimpleNamespace())
+        await load("_resume_userbot_delivery", self.ns)(userbot, row)
+        self.ns["_send_media_with_bot"].assert_awaited_once_with(self.bot, "video", "file", 7, False, False)
+        self.assertIsNone(await store.next_delivery(33, 44))
+
+    async def run_factory_batch(self, *, retry_succeeds, short_receipt=False):
+        class Rejected(Exception):
+            pass
+
+        store = self.stores.received_media
+        async with self.stores._database.transaction(write=True) as conn:
+            await conn.execute("INSERT INTO user_expire (user_id, expire_timestamp, update_timestamp) VALUES (7,1000,1)")
+        runway = SimpleNamespace(id=77, get_file=AsyncMock(side_effect=Rejected("wrong file identifier")))
+        requests = []
+        delivered = []
+        receipts = {}
+        messages = {}
+        stock = AsyncMock(return_value=None)
+
+        @asynccontextmanager
+        async def observe(bot_id, tag, sticker_uid):
+            receipts[tag] = asyncio.get_running_loop().create_future()
+            yield receipts[tag]
+
+        async def reply(target, uid, *, media=True, attachment=None):
+            await self.ns["on_x_man_reply"](SimpleNamespace(
+                from_user=SimpleNamespace(id=target), message_id=100 + len(requests),
+                reply_to_message=messages[target, uid], uid=attachment or uid,
+                file_id=f"recovered-{uid}" if media else "na",
+            ))
+
+        async def send_message(chat_id, *args, **kwargs):
+            if chat_id == 7:
+                return SimpleNamespace(chat=SimpleNamespace(id=7), message_id=99)
+            uid = args[0]
+            requests.append((chat_id, uid))
+            current = SimpleNamespace(message_id=len(requests), text=uid)
+            messages[chat_id, uid] = current
+            if chat_id == 11 and uid == "3" and requests.count((11, "3")) == 1:
+                # While item 3 is pending, a wrong attachment and then the
+                # correct attachment arrive for the earlier item 1.
+                await reply(11, "1", attachment="3")
+                if retry_succeeds:
+                    await reply(11, "1")
+            if chat_id == 22 and uid in {"1", "4"}:
+                await reply(chat_id, uid, media=False)
+            elif chat_id == 22 and uid in {"3", "8"}:
+                pass
+            elif chat_id == 11 and uid in {"1", "3", "4"}:
+                if retry_succeeds and requests.count((chat_id, uid)) == 2:
+                    await reply(chat_id, uid)
+            else:
+                await reply(chat_id, uid)
+            return current
+
+        async def send_media(active, kind, file_id, receiver, *args, **kwargs):
+            self.assertIs(active, self.bot, "No individual delivery to the recipient")
+            if file_id.startswith("original-"):
+                raise Rejected("wrong file identifier")
+            uid = file_id.split("-")[1]
+            receipts[kwargs["caption"]].set_result((33, int(uid)))
+            if uid == "9":
+                # No time has been refunded yet. A new stored copy for
+                # item 4 can now satisfy its request on the second pass.
+                self.assertIsNone(await store.next_delivery(33, 44))
+                async with self.stores._database.transaction() as conn:
+                    self.before_retry = await conn.fetchrow("SELECT expire_timestamp FROM user_expire WHERE user_id=7")
+                if retry_succeeds:
+                    await store.complete_backup(dict(file_unique_id="4", userbot_id=44, receipt_tag=None), 33, 4)
+            return SimpleNamespace(uid=uid)
+
+        async def send_album(chat_id, media, protect_content):
+            self.assertEqual(chat_id, 7)
+            if media[0]["file_id"].startswith("original-"):
+                raise Rejected("failed to send message #1: wrong file identifier")
+            self.assertIsNone(await store.next_delivery(33, 44))
+            progress = await store.get_recovery_progress("flight.1")
+            self.assertEqual(progress["succeeded"], 0)
+            self.assertTrue(all(item["file_id"].startswith("runway-") for item in media))
+            delivered.extend(item["file_unique_id"] for item in media)
+            acknowledged = media[:-1] if short_receipt else media
+            return [SimpleNamespace(uid=item["file_unique_id"]) for item in acknowledged]
+
+        runway.send_media_group = AsyncMock(side_effect=send_album)
+        self.bot.send_message.side_effect = send_message
+        self.bot.forward_message = AsyncMock()
+        self.ns.update(
+            Message=object, Any=object, Bot=object, os=os, Callable=Callable, Awaitable=Awaitable,
+            TelegramFileId=SimpleNamespace(sending_type=lambda kind, file_id: kind),
+            _normalize_receiver_chat_id=lambda receiver, **kwargs: receiver, _album_kind=lambda kind: kind,
+            _build_input_media=lambda item, **kwargs: item, ENCODED_FORWARD_SEND_LOCK=asyncio.Lock(),
+            _is_invalid_media_reference_error=lambda exc: True, _send_media_with_bot=send_media,
+            active_userbot=SimpleNamespace(user_id=44, observe_bot_upload=observe, find_bot_upload=AsyncMock(return_value=None)),
+            BACKUP_JOB_SCHEDULER=BackupScheduler(), MEDIA_VIEW_CONSUMPTION_MINUTES=5, BOT_NAME="tower",
+            TelegramAPIError=Rejected, TelegramBadRequest=Rejected, TelegramEntityTooLarge=OverflowError,
+            TelegramNetworkError=ConnectionError, TelegramServerError=OSError, BACKUP_MAN_REPLY_TIMEOUT_SECONDS=1,
+            SharedConfig={"x_man_bot_id": 11, "x_man_bot_id2": 22}, _request_stock_backup=stock,
+            nullcontext=nullcontext, X_MAN_REQUEST_LOCK=asyncio.Lock(), X_MAN_REPLY_TIMEOUT_SECONDS=0.005,
+            _extract_media_unique_id=lambda message: message.uid,
+            _get_x_man_reply_file_id=lambda msg, uid: msg.file_id if msg.uid == uid else None,
+            _forward_userbot_media=AsyncMock(side_effect=lambda user, bot, uid, *args: f"runway-{uid}"),
+        )
+        for name in ("on_x_man_reply", "_request_x_man", "_upload_userbot_backup",
+                     "_request_backup_man", "_send_all_media_with_bot"):
+            load(name, self.ns)
+        data = dict(_request_id="flight", _deadline=253402214400, items=[
+            dict(file_type="video", file_id=f"original-{i}", file_unique_id=str(i)) for i in range(1, 10)
+        ])
+        output = StringIO()
+        with redirect_stdout(output), patch.dict(os.environ, USERBOT_ENABLED="true"):
+            sent, skipped = await self.ns["_send_all_media_with_bot"](SimpleNamespace(from_user=None), data, 7, runway)
+        self.assertEqual(self.before_retry["expire_timestamp"], 1000)
+        self.assertEqual(stock.await_count, 9)
+        self.assertEqual(runway.send_media_group.await_count, 2)
+        self.assertEqual(delivered, list("123456789" if retry_succeeds else "256789"))
+        self.assertEqual(len(sent), len(delivered) - int(short_receipt))
+        self.assertEqual([uid for target, uid in requests if target == 22],
+                         list("1234567893" if retry_succeeds else "123456789134"))
+        expected_skipped = [] if retry_succeeds else [1, 3, 4]
+        if short_receipt:
+            expected_skipped.append(9)
+            self.assertIn("送達未確認 flight.9", output.getvalue())
+        self.assertEqual([item["_item_index"] for item in skipped], expected_skipped)
+        self.assertTrue(all(item["_delivery_state"] == "refunded" for item in skipped))
+        self.assertEqual(output.getvalue().count("[TAKEOFF] 資源取得失敗"), len(skipped) - int(short_receipt))
+        self.assertFalse(self.bot._airport_late_requests)
+        self.assertIsNone(await store.next_delivery(33, 44))
+        async with self.stores._database.transaction() as conn:
+            user = await conn.fetchrow("SELECT expire_timestamp FROM user_expire WHERE user_id=7")
+            jobs = await conn.fetch("SELECT * FROM userbot_backup_job")
+        self.assertEqual(jobs, [])
+        self.assertEqual(user["expire_timestamp"], 1000 + len(skipped) * 5 * 60)
+        progress = await store.get_recovery_progress("flight.1")
+        self.assertEqual((progress["succeeded"], progress["failed"], progress["pending"]), (len(sent), len(skipped), 0))
 
     async def test_partial_album_receipt_identifies_only_the_unconfirmed_item(self):
         self.bot.send_media_group = AsyncMock(return_value=["first"])

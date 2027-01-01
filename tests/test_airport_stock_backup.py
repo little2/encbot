@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, AsyncMock
+from utils.airport_recovery_log import RecoveryLog
 
 
 class Rejected(Exception):
@@ -46,7 +47,7 @@ class AirportStockBackupTests(unittest.IsolatedAsyncioTestCase):
         self.settings = dict(bot_token="202:test", bot_name="stockbot")
         self.send = AsyncMock()
         self.request_x = AsyncMock(return_value="replacement")
-        self.ns = dict(asyncio=asyncio, bot=self.bot, bot_name="tower", received_media_store=self.store,
+        self.ns = dict(asyncio=asyncio, bot=self.bot, bot_name="tower", received_media_store=self.store, RecoveryLog=RecoveryLog,
                        _get_stock_bot_settings=AsyncMock(side_effect=lambda: self.settings),
                        _replace_unavailable_stock_bot=AsyncMock(), TelegramUnauthorizedError=Unauthorized,
                        _telegram_call_with_retry=AsyncMock(),
@@ -147,7 +148,7 @@ class AirportStockBackupTests(unittest.IsolatedAsyncioTestCase):
                 self.send.side_effect = send
                 result = await self.ns["_upload_userbot_backup"](self.userbot, self.job, AsyncMock())
                 self.assertEqual(result, (101, 88))
-                self.request_x.assert_awaited_once_with("unique", self.bot, report_progress=ANY)
+                self.request_x.assert_awaited_once_with("unique", self.bot, report_progress=ANY, attempts=ANY)
                 self.store.complete_backup.assert_awaited_once_with(self.job, 101, 88)
 
     async def test_stock_timeout_uses_history_receipt(self):

@@ -79,6 +79,8 @@ class ReceivedMediaStore(Protocol):
     async def next_delivery(self, tower_id: int, userbot_id: int) -> dict | None: ...
     async def claim_delivery(self, key: str) -> bool: ...
     async def settle_delivery(self, key: str, outcome: str, expected: str) -> bool: ...
+    async def append_recovery_attempt(self, step: str, *, delivery_id: str | None = None,
+                                      receipt_tag: str | None = None) -> None: ...
     async def record_recovery_progress(self, key: str, chat_id: int, message_id: int,
                                        total_items: int, outcome: str = "pending") -> None: ...
     async def get_recovery_progress(self, key: str) -> dict | None: ...
@@ -601,13 +603,14 @@ class _ReceivedMediaStore:
                     await conn.execute("""
                         INSERT INTO userbot_delivery (delivery_id, tower_id, userbot_id, receipt_tag,
                             runway_id, receiver_id, file_unique_id, file_type, no_forward, if_spoiler,
-                            flash_seconds, minutes, deadline, status, updated_at)
-                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'waiting',$14)
+                            flash_seconds, minutes, deadline, status, updated_at, attempt_history)
+                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'waiting',$14,$15)
                         ON CONFLICT(delivery_id) DO NOTHING
                     """, delivery["id"], tower_id, userbot_id, row["receipt_tag"], delivery["runway_id"],
                          delivery["receiver_id"], item["file_unique_id"], item["file_type"],
                          int(bool(item.get("no_forward"))), int(bool(item.get("if_spoiler"))),
-                         int(item.get("flash_seconds", 0)), delivery["minutes"], delivery["deadline"], now)
+                         int(item.get("flash_seconds", 0)), delivery["minutes"], delivery["deadline"], now,
+                         delivery.get("attempt_history", ""))
                 if row["retry_at"] > now:
                     return {**dict(row), "since": row["first_attempt"], "lookup_only": True}
             else:
@@ -661,6 +664,17 @@ class _ReceivedMediaStore:
                 ORDER BY d.updated_at, d.delivery_id LIMIT 1
             """, tower_id, userbot_id, now, now - 300)
             return dict(row) if row else None
+
+    async def append_recovery_attempt(self, step, *, delivery_id=None, receipt_tag=None):
+        column, key = ("delivery_id", delivery_id) if delivery_id is not None else ("receipt_tag", receipt_tag)
+        async with self.database.transaction(write=True) as conn:
+            # A background worker may poll the same receipt for the lifetime of a flight.
+            # Keep each distinct observation once, in the order it first occurred.
+            await conn.execute(f"""
+                UPDATE userbot_delivery SET attempt_history=attempt_history || $1
+                WHERE {column}=$2 AND status IN ('waiting','sending')
+                  AND REPLACE($3 || attempt_history || $3, $1 || $3, '') = $3 || attempt_history || $3
+            """, "\n" + step, key, "\n")
 
     async def claim_delivery(self, key):
         async with self.database.transaction(write=True) as conn:
@@ -1177,6 +1191,7 @@ async def _initialize_airport_schema_on_connection(conn, backend):
             deadline BIGINT NOT NULL, status TEXT NOT NULL, updated_at BIGINT NOT NULL
         )
     """)
+    await _ensure_columns(conn, backend, "userbot_delivery", {"attempt_history": "TEXT NOT NULL DEFAULT ''"})
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_delivery_ready ON userbot_delivery(tower_id,userbot_id,status,updated_at)")
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_delivery_receipt ON userbot_delivery(receipt_tag,status)")
     await conn.execute("""

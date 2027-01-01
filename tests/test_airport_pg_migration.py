@@ -98,6 +98,10 @@ class AirportMigrationSourceTests(unittest.TestCase):
 
     def test_legacy_optional_columns_receive_runtime_defaults(self):
         with closing(sqlite3.connect(self.source)) as conn, conn:
+            for table in migration.USERBOT_TABLES:
+                conn.execute(migration.AIRPORT_DDL[table])
+            conn.execute("""INSERT INTO userbot_delivery VALUES
+                ('request.1',1,2,'tag',3,4,'uid','video',0,0,0,5,99,'waiting',1,'history')""")
             conn.execute("DROP INDEX idx_received_media_batch_id")
             for table, defaults in migration.LEGACY_DEFAULTS.items():
                 for column in defaults:
@@ -106,6 +110,7 @@ class AirportMigrationSourceTests(unittest.TestCase):
         self.assertEqual(snapshot.tables["batch"][0][10:13], (1, 0, "99991231235959"))
         self.assertEqual(snapshot.tables["received_media"][0][1], "")
         self.assertIsNone(snapshot.tables["received_media"][0][-1])
+        self.assertEqual(snapshot.tables["userbot_delivery"][0][-1], "")
 
     def test_invalid_status_duplicate_composite_key_and_bad_types_fail(self):
         snapshot = self.snapshot()

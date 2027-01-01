@@ -39,6 +39,7 @@ from types import SimpleNamespace
 
 from utils.bot_cache import BotCache
 from utils.backup_scheduler import BackupScheduler
+from utils.airport_recovery_log import RecoveryLog
 from utils.async_locks import TaskReentrantLock
 
 BOT_CACHE_MAX_SIZE = 5
@@ -1648,7 +1649,7 @@ async def _wait_for_userbot_media_with_bot(active_bot, file_unique_id, userbot_i
 async def _request_x_man(
 	file_unique_id: str,
 	sending_bot: Bot | None = None,
-	*, report_progress=None,
+	*, report_progress=None, attempts=None,
 ) -> str | None:
 	global X_MAN_PENDING_REPLY
 	global X_MAN_PENDING_REQUEST_MESSAGE_ID, X_MAN_PENDING_FILE_UNIQUE_ID
@@ -1661,11 +1662,13 @@ async def _request_x_man(
 			except Exception as exc:
 				print(f"[X_MAN] progress update failed: {exc}", flush=True)
 
+	attempts = attempts if attempts is not None else RecoveryLog()
 	active_bot = sending_bot if sending_bot is not None else bot
 	primary_id = int(SharedConfig.get("x_man_bot_id", 0) or 0)
 	preferred_id = int(SharedConfig.get("x_man_bot_id2", 0) or 0)
 	targets = list(dict.fromkeys(target for target in (preferred_id, primary_id) if target > 0))
 	if not targets:
+		await attempts.add("查詢製造廠設定", "沒有配置製造廠")
 		print("[X_MAN] no X_MAN bot is configured", flush=True)
 		await report("⚠️ 未配置制造厂")
 		return None
@@ -1686,6 +1689,7 @@ async def _request_x_man(
 			X_MAN_REPLY_MESSAGE_ID = None
 			reply_file_id = None
 			try:
+				await attempts.add(f"向{factory}請求媒體")
 				await report(f"🛠 向{factory}请求媒体")
 				request_message = await active_bot.send_message(target_id, file_unique_id)
 				X_MAN_PENDING_REQUEST_MESSAGE_ID = request_message.message_id
@@ -1699,6 +1703,7 @@ async def _request_x_man(
 
 				# 若第二个失败、原机器人成功，会额外将收到的媒体转发给 x_man_bot_id2
 				if reply_file_id and reply_file_id != "na":
+					await attempts.add(f"{factory}已返回媒體")
 					await report(f"✅ {factory}已返回媒体")
 					if preferred_failed and target_id == primary_id and X_MAN_REPLY_MESSAGE_ID is not None:
 						try:
@@ -1712,11 +1717,14 @@ async def _request_x_man(
 							print(f"[X_MAN] media backfill to {preferred_id} failed: {exc}", flush=True)
 							await report("⚠️ 第二制造厂补发失败，已取得的媒体仍可使用")
 					return reply_file_id
+				await attempts.add(f"{factory}回覆查無媒體")
 				await report(f"⚠️ {factory}未找到媒体")
 			except TimeoutError:
+				await attempts.add(f"{factory}在 {X_MAN_REPLY_TIMEOUT_SECONDS} 秒內未完成請求")
 				print(f"[X_MAN] reply timed out: bot={target_id} file_unique_id={file_unique_id}", flush=True)
 				await report(f"⌛ {factory}回复超时")
 			except Exception as exc:
+				await attempts.add(f"{factory}請求失敗", exc)
 				print(f"[X_MAN] request to {target_id} failed: {exc}", flush=True)
 				await report(f"⚠️ {factory}请求失败")
 			finally:
@@ -1770,8 +1778,9 @@ async def _forward_userbot_media(
 				BACKUP_MAN_PENDING_USERBOT_ID = None
 
 
-async def _request_stock_backup(userbot, job, report):
+async def _request_stock_backup(userbot, job, report, *, attempts=None):
 	"""Try the existing file reference with stock and confirm userbot receipt."""
+	attempts = attempts if attempts is not None else RecoveryLog()
 	attempted_tokens: set[str] = set()
 	while True:
 		settings = await _get_stock_bot_settings()
@@ -1782,32 +1791,42 @@ async def _request_stock_backup(userbot, job, report):
 
 
 		if not isinstance(token, str) or not token.strip() or not job.get("file_id"):
+			await attempts.add("檢查機庫備援", "缺少原始 file_id" if not job.get("file_id") else "沒有配置可用的機庫機器人")
 			return None
 		if token.strip() in attempted_tokens:
+			await attempts.add("選擇替代機庫", "沒有其他可用的機庫機器人")
 			return None
 		attempted_tokens.add(token.strip())
 		try:
+			await attempts.add(f"機庫 {stock_bot_name or 'STOCK_BOT'} 取件")
 			await report("📦 联系机库支援5️⃣")
 			async with SEND_BOT_CACHE.use(token.strip()) as stock_bot:
 				uid = job["file_unique_id"]
 				sticker_uid = uid if job["file_type"] == "sticker" else None
 				async with userbot.observe_bot_upload(stock_bot.id, job["receipt_tag"], sticker_uid) as receipt:
 					if not await received_media_store.begin_backup_send(job):
+						await attempts.add("機庫上傳", "未取得此備份工作的傳送權")
 						return None
 					message = await asyncio.wait_for(_send_media_with_bot(
 						stock_bot, job["file_type"], job["file_id"], job["userbot_id"],
 						False, False, caption=job["receipt_tag"],
 					), timeout=30)
 					if message is None or _extract_media_unique_id(message) != uid:
+						await attempts.add("機庫上傳", "沒有傳送回應" if message is None else "回傳媒體的唯一識別碼不符")
 						return None
 					try:
 						return await asyncio.wait_for(asyncio.shield(receipt), BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
 					except TimeoutError:
-						return await asyncio.wait_for(userbot.find_bot_upload(
+						await attempts.add("機庫回執逾時，查詢上傳紀錄")
+						location = await asyncio.wait_for(userbot.find_bot_upload(
 							stock_bot.id, settings.get("bot_name"), job["receipt_tag"],
 							sticker_uid, job.get("since") or job["first_attempt"],
 						), timeout=10)
+						if not location:
+							await attempts.add("機庫上傳紀錄查無回執")
+						return location
 		except Exception as exc:
+			await attempts.add("機庫取件失敗", exc)
 			if isinstance(exc, TelegramUnauthorizedError):
 				await _replace_unavailable_stock_bot(token.strip())
 
@@ -1827,12 +1846,21 @@ async def _request_stock_backup(userbot, job, report):
 		return None
 
 
-async def _upload_userbot_backup(userbot, job, report):
+async def _upload_userbot_backup(userbot, job, report, *, attempts=None):
 	"""Send one reserved upload and commit only a receipt from C."""
 	uid = job["file_unique_id"]
 	tag = job["receipt_tag"]
 	sticker_uid = uid if job["file_type"] == "sticker" else None
 	stock_location = None
+
+	async def save_step(step):
+		await received_media_store.append_recovery_attempt(step, receipt_tag=tag)
+
+	# An upload can serve several waiting requests. Save its steps for every waiter.
+	attempts = RecoveryLog(
+		steps=attempts.steps if attempts is not None else None,
+		save=save_step if (attempts is not None and attempts.save is not None) or job.get("has_waiting_delivery") else None,
+	)
 
 	async def known_receipt():
 		if receipt.done():
@@ -1844,13 +1872,22 @@ async def _upload_userbot_backup(userbot, job, report):
 		location = await known_receipt()
 		if not location:
 			try:
+				await attempts.add("查詢塔台上傳紀錄")
 				location = await userbot.find_bot_upload(bot.id, BOT_NAME, tag, sticker_uid, job["since"])
 			except ValueError as exc:
+				await attempts.add("查詢塔台上傳紀錄失敗", exc)
 				print(f"[USERBOT_BACKUP] cannot resolve previous upload: {exc}", flush=True)
 		return location or await known_receipt()
 
-	async def send(file_id):
-		if await known_receipt() or not await received_media_store.begin_backup_send(job) or receipt.done():
+	async def send(file_id, source):
+		if await known_receipt():
+			return
+		if not await received_media_store.begin_backup_send(job):
+			await attempts.add("塔台上傳", "未取得此備份工作的傳送權")
+			return
+		await attempts.add(f"準備由塔台使用{source} file_id 上傳至備份帳號")
+		if receipt.done():  # A receipt can arrive while the attempt is being persisted.
+			await attempts.add("已收到備份回執，略過此次上傳")
 			return
 		message = await asyncio.wait_for(_send_media_with_bot(
 			bot, job["file_type"], file_id, job["userbot_id"], False, False, caption=tag,
@@ -1864,40 +1901,42 @@ async def _upload_userbot_backup(userbot, job, report):
 		nonlocal stock_location
 		if job["file_id"]:
 			try:
-				await send(job["file_id"])
+				await send(job["file_id"], "原始")
 				return True
-			except TelegramEntityTooLarge:
-				pass
+			except TelegramEntityTooLarge as exc:
+				await attempts.add("塔台上傳遭拒", exc)
 			except (TelegramNetworkError, TelegramServerError):
 				raise
-			except TelegramAPIError:
-				pass
+			except TelegramAPIError as exc:
+				await attempts.add("塔台上傳遭拒", exc)
 		if await known_receipt():
 			return True
 		await report("🗼 调度备用班机4️⃣")
-		stock_location = await _request_stock_backup(userbot, job, report)
+		stock_location = await _request_stock_backup(userbot, job, report, attempts=attempts)
 		if stock_location or await known_receipt():
 			return True
 		await report("🛠 联系制造厂")
-		replacement = await _request_x_man(uid, bot, report_progress=report)
+		replacement = await _request_x_man(uid, bot, report_progress=report, attempts=attempts)
 		if not replacement:
 			return False
 		await received_media_store.save_backup_file(tag, replacement)
-		await send(replacement)
+		await send(replacement, "製造廠回傳的")
 		return True
 
 	async with userbot.observe_bot_upload(bot.id, tag, sticker_uid) as receipt:
 		location = await reconcile() if job["first_attempt"] else await known_receipt()
 		if not location and job.get("lookup_only"):
+			await attempts.add("查詢既有備份回執", "尚無回執，此次工作僅查詢")
 			return None
 		if not location:
 			try:
 				if not await send_from_b():
 					await received_media_store.release_rejected_backup(job)
 					return None
-			except (OSError, TelegramNetworkError, TelegramServerError):
-				pass  # Telegram may already have accepted the upload.
-			except TelegramAPIError:
+			except (OSError, TelegramNetworkError, TelegramServerError) as exc:
+				await attempts.add("塔台上傳未確認", exc)
+			except TelegramAPIError as exc:
+				await attempts.add("塔台上傳失敗", exc)
 				await received_media_store.release_rejected_backup(job)
 				raise
 			location = stock_location or await known_receipt()
@@ -1907,6 +1946,8 @@ async def _upload_userbot_backup(userbot, job, report):
 					location = await asyncio.wait_for(asyncio.shield(receipt), BACKUP_MAN_REPLY_TIMEOUT_SECONDS)
 				except TimeoutError:
 					location = await reconcile()
+					if not location:
+						await attempts.add("等待備份回執逾時，上傳紀錄亦無回執")
 	if location:
 		await received_media_store.complete_backup(job, *location)
 	return location
@@ -1916,7 +1957,9 @@ async def _request_backup_man(
 	item_data: dict, sending_bot: Bot | None = None, *,
 	report_progress: Callable[[str], Awaitable[None]] | None = None,
 	accept_file_id: Callable[[str], Awaitable[bool]] | None = None,
+	attempts=None,
 ) -> str | None:
+	attempts = attempts if attempts is not None else RecoveryLog()
 	async def report(stage):
 		if report_progress is not None:
 			await report_progress(stage)
@@ -1924,41 +1967,64 @@ async def _request_backup_man(
 	await report("🔎 调度停机坪班机2️⃣")
 	userbot = active_userbot
 	if userbot is None or not userbot.user_id:
+		await attempts.add("檢查備份帳號", "Userbot 尚未就緒")
 		return None
 	file_id = str(item_data.get("file_id") or "")
 	uid = str(item_data.get("file_unique_id") or "")
 	if not uid:
+		await attempts.add("查詢原始 file_id 對應的媒體識別碼")
 		records = await received_media_store.get_by_file_id(file_id)
 		uid = records[0]["file_unique_id"] if records else TelegramFileId.file_id_to_unique_id(file_id)
 	active_bot = sending_bot if sending_bot is not None else bot
+	await attempts.add("查詢停機坪備份位置")
 	locations = await received_media_store.get_backup_locations(uid, userbot.user_id)
+	if not locations:
+		await attempts.add("停機坪查無備份位置")
 	for chat_id, message_id in locations:
+		await attempts.add(f"轉發停機坪副本 {chat_id}/{message_id} 至跑道")
 		await report("🔧 检查备用班机3️⃣")
 		try:
 			candidate = await _forward_userbot_media(userbot, active_bot, uid, chat_id, message_id)
 		except Exception as exc:
+			await attempts.add("副本轉發失敗", exc)
 			print(f"[USERBOT_RECOVERY] copy {chat_id}/{message_id} unavailable: {exc}", flush=True)
 			continue
-		if candidate and (accept_file_id is None or await accept_file_id(candidate)):
+		if not candidate:
+			await attempts.add("副本轉發後未取得可用的 file_id")
+		elif accept_file_id is None or await accept_file_id(candidate):
 			return candidate
 
 	await report("🗼 申请塔台支援3️⃣")
+	await attempts.add("申請塔台備份工作")
+	delivery = item_data.get("_delivery")
+	if delivery:
+		delivery["attempt_history"] = "\n".join(attempts.steps)
 	job = await received_media_store.reserve_backup(
 		bot.id, userbot.user_id, {**item_data, "file_unique_id": uid},
 	)
 	if job is None:
+		await attempts.add("塔台未能預約備份工作")
 		return None
-	delivery = item_data.get("_delivery")
 	if delivery:
 		item_data["_delivery_waiting"] = True
-	location = await asyncio.wait_for(_upload_userbot_backup(userbot, job, report), timeout=180)
+		async def save_step(step):
+			await received_media_store.append_recovery_attempt(step, delivery_id=delivery["id"])
+		attempts.save = save_step
+	try:
+		location = await asyncio.wait_for(_upload_userbot_backup(userbot, job, report, attempts=attempts), timeout=180)
+	except TimeoutError as exc:
+		await attempts.add("等待塔台備份工作逾時", exc)
+		raise
 	if not location:
 		return None
 	await report("🛫 备用班机待起飞")
+	await attempts.add("將新取得的備份轉發至跑道")
 	candidate = await _forward_userbot_media(userbot, active_bot, uid, *location)
 	if not candidate:
+		await attempts.add("轉發備份後未取得可用的 file_id")
 		return None
 	if delivery and not await received_media_store.claim_delivery(delivery["id"]):
+		await attempts.add("未取得此筆送達工作的傳送權")
 		return None
 	accepted = accept_file_id is None or await accept_file_id(candidate)
 	if delivery:
@@ -1999,45 +2065,72 @@ async def _resume_userbot_delivery(userbot, row):
 	key = row["delivery_id"]
 	status = row["status"]
 	outcome = "failed"
+	async def save_step(step):
+		await received_media_store.append_recovery_attempt(step, delivery_id=key)
+
+	attempts = RecoveryLog(steps=(row.get("attempt_history") or "").splitlines(), save=save_step)
+	reason = None
 
 	async def deliver(runway):
-		nonlocal status, outcome
+		nonlocal status, outcome, reason
+		await attempts.add(f"將備份 {row['chat_id']}/{row['message_id']} 轉發至跑道 {row['runway_id']}")
 		candidate = await _forward_userbot_media(
 			userbot, runway, row["file_unique_id"], row["chat_id"], row["message_id"],
 		)
-		if not candidate or not await received_media_store.claim_delivery(key):
+		if not candidate:
+			reason = "轉發備份後，跑道未取得可用的 file_id"
+			return
+		if not await received_media_store.claim_delivery(key):
+			reason = "未取得此筆送達工作的傳送權"
 			return
 		status, outcome = "sending", "uncertain"
 		try:
+			await attempts.add("跑道使用備份 file_id 傳送媒體")
 			message = await _send_media_with_bot(
 				runway, row["file_type"], candidate, row["receiver_id"],
 				bool(row["no_forward"]), bool(row["if_spoiler"]),
 			)
-		except (TelegramBadRequest, TelegramForbiddenError):
+		except (TelegramBadRequest, TelegramForbiddenError) as exc:
+			await attempts.add("Telegram 拒絕跑道傳送", exc)
 			outcome = "failed"
 			return
 		if message:
 			outcome = "sent"
 			if row["flash_seconds"]:
 				asyncio.create_task(_delete_message_later(message, row["flash_seconds"]))
+		else:
+			reason = "Telegram 未回傳媒體送達回執"
 
 	try:
 		if status == "sending":
 			outcome = "uncertain"  # A previous worker may already have sent to E.
-		elif row["chat_id"] is not None and row["deadline"] > int(app_now().timestamp()):
+			reason = "先前的跑道傳送未留下最終回執"
+		elif row["chat_id"] is None:
+			reason = "等待回執已截止，仍無備份位置" if row["deadline"] <= int(app_now().timestamp()) else "備份工作已結束，仍無備份位置"
+			if attempts.steps:
+				reason += f"（{attempts.steps[-1]}）"
+			await attempts.add("查詢備份回執")
+		elif row["deadline"] <= int(app_now().timestamp()):
+			reason = "已取得備份位置，但申請已到期"
+		else:
 			if row["runway_id"] == bot.id:
 				await deliver(bot)
 			else:
+				await attempts.add(f"查詢原跑道 {row['runway_id']} 的機器人設定")
 				async with database_stores._database.transaction() as conn:
 					user = await conn.fetchrow("SELECT bot_token FROM user_info WHERE user_id=$1", row["receiver_id"])
 				token = str(user["bot_token"] or "").strip() if user else ""
 				if token and token.partition(":")[0] == str(row["runway_id"]):
 					async with SEND_BOT_CACHE.use(token) as runway:
 						await deliver(runway)
+				else:
+					reason = "找不到符合原跑道的機器人憑證"
 	except Exception as exc:
+		await attempts.add("背景取件或送達中斷", exc)
 		print(f"[USERBOT_DELIVERY] {key}: {exc}", flush=True)
 	if await received_media_store.settle_delivery(key, outcome, status):
-
+		if outcome != "sent":
+			attempts.print_failure(f"{key} 跑道={row['runway_id']}", reason, uncertain=outcome == "uncertain")
 		text = {
 			"sent": "✅ 等待恢复的资源已送达，使用原申请预留的飞行期限。",
 			"failed": "⚠️ 资源获取失败，已退回本项飞行期限。\n\n🎈 更多细节请见 https://telegra.ph/zfly-10-27 ",
@@ -2079,6 +2172,10 @@ async def _userbot_backup_upload_worker(userbot):
 						user_backup_streak = user_backup_streak + 1 if job.get("has_waiting_delivery") else 0
 						await asyncio.wait_for(_upload_userbot_backup(userbot, job, report), timeout=180)
 		except Exception as exc:
+			if job and job.get("has_waiting_delivery"):
+				async def save_step(step):
+					await received_media_store.append_recovery_attempt(step, receipt_tag=job["receipt_tag"])
+				await RecoveryLog(save=save_step).add("背景備份工作中斷", exc)
 			print(f"[USERBOT_BACKUP] pending upload: {exc}", flush=True)
 		await asyncio.sleep(MEDIA_FORWARD_INTERVAL_SECONDS if job else 5)
 
@@ -2585,7 +2682,9 @@ async def _send_all_media(
 	receiver_id: int | str | None = None,
 	bot_token: str | None = None,
 ) -> tuple[list[Message], list[dict[str, Any]], str]:
+	started_delivery = False
 	async def send_with(active_bot: Bot) -> tuple[list[Message], list[dict[str, Any]], str]:
+		nonlocal started_delivery
 		sendingbot_username = ""
 		if active_bot is bot:
 			sendingbot_username = str(BOT_NAME or "").strip().lstrip("@")
@@ -2628,6 +2727,7 @@ async def _send_all_media(
 			raise RuntimeError("发送媒体的机器人没有 username")
 
 		try:
+			started_delivery = True
 			sent_messages, skipped_items = await _send_all_media_with_bot(
 				message,
 				data,
@@ -2640,10 +2740,17 @@ async def _send_all_media(
 			raise
 
 	token = str(bot_token or "").strip()
-	if token and token != bot.token:
-		async with SEND_BOT_CACHE.use(token) as sending_bot:
-			return await send_with(sending_bot)
-	return await send_with(bot)
+	try:
+		if token and token != bot.token:
+			async with SEND_BOT_CACHE.use(token) as sending_bot:
+				return await send_with(sending_bot)
+		return await send_with(bot)
+	except Exception as exc:
+		if not started_delivery:
+			attempts = RecoveryLog()
+			await attempts.add("連線並檢查所選跑道", exc)
+			attempts.print_failure(data.get("_request_id", ""))
+		raise
 
 
 async def _send_all_media_with_bot(
@@ -2660,6 +2767,12 @@ async def _send_all_media_with_bot(
 		{**item, "file_type": TelegramFileId.sending_type(item["file_type"], item.get("file_id")), "_item_index": index}
 		for index, item in enumerate(source_items, start=1)
 	]
+	item_logs = {item["_item_index"]: RecoveryLog() for item in items}
+
+	def print_item_failure(item, reason=None, *, uncertain=False):
+		index = item["_item_index"]
+		key = f"{data.get('_request_id', 'item')}.{index} 跑道={getattr(sending_bot, 'id', '?')}"
+		item_logs[index].print_failure(key, reason, uncertain=uncertain)
 
 	no_forward = bool(data.get("no_forward", False))
 	if_spoiler = bool(data.get("if_spoiler", False))
@@ -2700,18 +2813,20 @@ async def _send_all_media_with_bot(
 	async def send_item(item: dict[str, Any]) -> None:
 		nonlocal recovery_notice_sent, recovery_notice, recovery_succeeded, recovery_failed
 		item_data = {**data, **item}
+		attempts = item_logs[item["_item_index"]]
 		chat_id = _normalize_receiver_chat_id(
 			receiver_id, default_chat_id=message.from_user.id if message.from_user else None,
 		)
 
-		async def deliver(file_id):
+		async def deliver(file_id, *, original=False):
+			await attempts.add("跑道使用原始 file_id 傳送" if original else "跑道使用恢復的 file_id 傳送")
 			try:
 				sent = await _send_media_with_bot(
 					sending_bot, str(item_data["file_type"]), file_id, chat_id,
 					bool(item_data.get("no_forward", False)), bool(item_data.get("if_spoiler", False)),
 				)
 			except TelegramBadRequest as exc:
-				print(f"2004:exc=>{exc}=>{file_id}",flush=True)
+				await attempts.add("Telegram 拒絕跑道傳送", exc)
 				if _is_invalid_media_reference_error(exc):
 					return False
 				raise
@@ -2720,8 +2835,11 @@ async def _send_all_media_with_bot(
 			sent_messages.append(sent)
 			return True
 
-		if item_data.get("file_id") and await deliver(str(item_data["file_id"])):
-			return
+		if item_data.get("file_id"):
+			if await deliver(str(item_data["file_id"]), original=True):
+				return
+		else:
+			await attempts.add("檢查起飛碼", "沒有原始 file_id")
 		if not recovery_notice_sent:
 			recovery_notice_sent = True
 			try:
@@ -2758,22 +2876,23 @@ async def _send_all_media_with_bot(
 				await report_progress("⏳ 等候塔台调度1️⃣")
 				async with BACKUP_JOB_SCHEDULER.foreground():
 					delivered = bool(await _request_backup_man(
-						item_data, sending_bot, report_progress=report_progress, accept_file_id=deliver,
+						item_data, sending_bot, report_progress=report_progress, accept_file_id=deliver, attempts=attempts,
 					))
 			else:
 				file_id = str(item_data.get("file_id") or "")
 				uid = item_data.get("file_unique_id")
 				if not uid:
+					await attempts.add("查詢原始 file_id 對應的媒體識別碼")
 					records = await received_media_store.get_by_file_id(file_id)
 					uid = records[0]["file_unique_id"] if records else TelegramFileId.file_id_to_unique_id(file_id)
 				await report_progress("⏳ 等候制造厂调度")
 				async with BACKUP_JOB_SCHEDULER.foreground():
 					await report_progress("🛠 申请班机恢复")
-					replacement = await _request_x_man(uid, sending_bot, report_progress=report_progress)
+					replacement = await _request_x_man(uid, sending_bot, report_progress=report_progress, attempts=attempts)
 				if replacement:
 					delivered = await deliver(replacement)
 		except Exception as exc:
-			print(f"[MEDIA_SEND] recovery failed for item {item['_item_index']}: {exc}", flush=True)
+			await attempts.add("備援取件中斷", exc)
 		if delivered:
 			recovery_succeeded += 1
 			await record_outcome("sent")
@@ -2781,10 +2900,12 @@ async def _send_all_media_with_bot(
 		elif item_data.get("_delivery_waiting"):
 			skipped_items.append({**item, "_delivery_state": "refunded" if item_data.get("_delivery_refunded") else "waiting"})
 			if item_data.get("_delivery_refunded"):
+				print_item_failure(item)
 				recovery_failed += 1
 			await record_outcome("failed" if item_data.get("_delivery_refunded") else "waiting")
 			await report_progress("🎫 已退回飞行期限" if item_data.get("_delivery_refunded") else "📡 等待送达确认")
 		else:
+			print_item_failure(item)
 			skipped_items.append(item)
 			recovery_failed += 1
 			await record_outcome("failed")
@@ -2805,6 +2926,8 @@ async def _send_all_media_with_bot(
 
 			try:
 				async with ENCODED_FORWARD_SEND_LOCK:
+					for item in pending_group:
+						await item_logs[item["_item_index"]].add("跑道以相簿傳送")
 					result = await sending_bot.send_media_group(
 						chat_id=_normalize_receiver_chat_id(
 							receiver_id,
@@ -2816,7 +2939,8 @@ async def _send_all_media_with_bot(
 						protect_content=no_forward,
 					)
 			except TelegramBadRequest as exc:
-
+				for item in pending_group:
+					await item_logs[item["_item_index"]].add("Telegram 拒絕相簿", exc)
 				if "chat not found" in str(exc):
 					sending_bot_info = await sending_bot.get_me()
 					sending_bot_username = str(sending_bot_info.username or "")
@@ -2837,6 +2961,8 @@ async def _send_all_media_with_bot(
 				print(f"[MEDIA_SEND:1627] media group sent successfully: {result}", flush=True)
 				sent_messages.extend(result)
 				if len(result) < len(pending_group):
+					for item in pending_group[len(result):]:
+						print_item_failure(item, f"相簿只收到 {len(result)}/{len(pending_group)} 項回執，此項未確認", uncertain=True)
 					skipped_items.extend(pending_group[len(result):])
 		else:
 			await send_item(pending_group[0])
@@ -2868,13 +2994,17 @@ async def _send_all_media_with_bot(
 		await flush_group()
 		delivery_finished = True
 	except Exception as exc:
+		completed = len(sent_messages) + len(skipped_items)
+		for item in items[completed:]:
+			attempts = item_logs[item["_item_index"]]
+			await attempts.add("批次傳送中斷" if attempts.steps else "此項尚未取件，批次已中斷", exc)
+			print_item_failure(item)
 		if not sent_messages and not any(item.get("_delivery_state") for item in skipped_items):
 			if "chat not found" in str(exc):
 				info = await sending_bot.get_me()
 				raise RuntimeError(f"需要先启用跑道 @{info.username} (私信机器人)，启用后再重新传送起飞码给我") from exc
 			raise
 		# Items are processed in order. Retain earlier acknowledgements on interruption.
-		completed = len(sent_messages) + len(skipped_items)
 		skipped_items.extend(items[completed:])
 		print(f"[MEDIA_SEND] stopped after {len(sent_messages)} confirmed deliveries: {exc}", flush=True)
 	finally:
@@ -9936,7 +10066,7 @@ async def _select_tower_bot_token(user_id: int) -> tuple[str, str]:
 			""", user_id, group_id, now_timestamp)
 			group_id = user["group_id"]
 
-	print(f"group_id={group_id} id={user_id % 10}",flush=True)
+	print(f"選擇跑道 group_id={group_id} id={user_id % 10}",flush=True)
 	async with database_stores._database.transaction() as conn:
 		if group_id == 35:
 			selected_bot = await conn.fetchrow("""
@@ -9952,9 +10082,13 @@ async def _select_tower_bot_token(user_id: int) -> tuple[str, str]:
 				ORDER BY created_at ASC, bot_id ASC LIMIT 1
 			""", user_id % 10)
 		else:
+			print(f"[TAKEOFF] 資源取得失敗\n已嘗試：依群組 {group_id} 選擇跑道\n最後原因：此群組沒有對應的跑道", flush=True)
 			return "", ""
 	user_bot_username = str(selected_bot["bot_username"] or "").strip() if selected_bot else ""
 	user_bot_token = str(selected_bot["bot_token"] or "").strip() if selected_bot else ""
+	if not user_bot_token:
+		reason = "選定的機器人缺少憑證" if selected_bot else "找不到狀態為 used 的跑道機器人"
+		print(f"[TAKEOFF] 資源取得失敗\n已嘗試：依群組 {group_id} 選擇跑道\n最後原因：{reason}", flush=True)
 
 	return user_bot_token, user_bot_username
 
@@ -10044,7 +10178,10 @@ async def extract_encode(
 		if not sent_media_messages and not (pending_count or refunded_count):
 			raise ValueError("没有收到任何媒体发送成功的回执")
 	except Exception as exc:
-		print(f"[TAKEOFF:7947] media delivery failed: {exc}", flush=True)
+		if not user_bot_token:
+			print(f"[TAKEOFF] 資源取得失敗\n已嘗試：依群組選擇跑道\n最後原因：{type(exc).__name__} {exc}", flush=True)
+		else:
+			print(f"[TAKEOFF:7947] media delivery failed: {exc}", flush=True)
 		if marked_flash_key:
 			USED_FLASH_NONCES.pop(marked_flash_key, None)
 

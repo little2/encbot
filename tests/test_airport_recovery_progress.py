@@ -1,20 +1,25 @@
 import ast
 import asyncio
+from contextlib import asynccontextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timezone
+from io import StringIO
 import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from typing import Awaitable, Callable
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from utils.airport_async_stores import create_airport_stores
 from utils.backup_scheduler import BackupScheduler
+from utils.airport_recovery_log import RecoveryLog
 
 SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 
 
 def load(name, namespace):
+    namespace.setdefault("RecoveryLog", RecoveryLog)
     node = next(n for n in ast.parse(SOURCE.read_text()).body
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
     node.decorator_list = []
@@ -102,3 +107,95 @@ class RecoveryProgressTests(unittest.IsolatedAsyncioTestCase):
         self.ns['received_media_store'] = self.stores.received_media
         await self.ns['_update_recovery_notice_from_store']('restart.1', '已退回本项飞行期限')
         self.assertIn('暂未恢复：1 班', self.bot.edit_message_text.await_args.kwargs['text'])
+
+    async def test_failure_prints_only_attempted_methods_for_the_failed_item(self):
+        for use_backup in (False, True):
+            with self.subTest(use_backup=use_backup):
+                await self.check_failed_item(use_backup)
+
+    async def test_partial_album_receipt_identifies_only_the_unconfirmed_item(self):
+        self.bot.send_media_group = AsyncMock(return_value=["first"])
+        self.ns.update(
+            Any=object, Message=object, Bot=object, ENCODED_FORWARD_SEND_LOCK=asyncio.Lock(),
+            TelegramFileId=SimpleNamespace(sending_type=lambda kind, file_id: kind),
+            _build_input_media=lambda item, **kwargs: item, _album_kind=lambda kind: kind,
+            _normalize_receiver_chat_id=lambda receiver, **kwargs: receiver,
+        )
+        send = load("_send_all_media_with_bot", self.ns)
+        data = dict(_request_id="album", items=[dict(file_id=i, file_type="photo") for i in ("a", "b")])
+        output = StringIO()
+        with redirect_stdout(output):
+            sent, skipped = await send(SimpleNamespace(from_user=None), data, 7, self.bot)
+        self.assertEqual(sent, ["first"])
+        self.assertEqual([item["_item_index"] for item in skipped], [2])
+        self.assertIn("送達未確認 album.2 跑道=33\n已嘗試：跑道以相簿傳送\n最後原因：相簿只收到 1/2 項回執", output.getvalue())
+        self.assertNotIn("album.1", output.getvalue())
+
+    async def check_failed_item(self, use_backup):
+        class Rejected(Exception):
+            pass
+
+        @asynccontextmanager
+        async def observe(*args):
+            yield asyncio.get_running_loop().create_future()
+
+        async def send_media(runway, kind, file_id, *args, **kwargs):
+            if file_id == "valid":
+                return "delivered"
+            raise Rejected("file reference expired")
+
+        notice = SimpleNamespace(chat=SimpleNamespace(id=7), message_id=99, edit_text=AsyncMock())
+
+        async def send_message(chat_id, *args, **kwargs):
+            if chat_id in (11, 22):
+                self.ns["X_MAN_PENDING_REPLY"].set_result("na")
+            return notice
+
+        self.bot.send_message.side_effect = send_message
+        self.ns.update(
+            Message=object, Any=object, Bot=object, os=os, Callable=Callable, Awaitable=Awaitable,
+            TelegramFileId=SimpleNamespace(sending_type=lambda kind, file_id: kind),
+            _normalize_receiver_chat_id=lambda receiver, **kwargs: receiver, _album_kind=lambda kind: None,
+            _is_invalid_media_reference_error=lambda exc: True, _send_media_with_bot=send_media,
+            active_userbot=SimpleNamespace(user_id=44, observe_bot_upload=observe),
+            BACKUP_JOB_SCHEDULER=BackupScheduler(), MEDIA_VIEW_CONSUMPTION_MINUTES=5,
+            TelegramAPIError=Rejected, TelegramBadRequest=Rejected, TelegramEntityTooLarge=OverflowError,
+            TelegramNetworkError=ConnectionError, TelegramServerError=OSError,
+            SharedConfig={"x_man_bot_id": 11, "x_man_bot_id2": 22}, _get_stock_bot_settings=AsyncMock(return_value={}),
+            nullcontext=nullcontext, X_MAN_REQUEST_LOCK=asyncio.Lock(), X_MAN_REPLY_TIMEOUT_SECONDS=1,
+        )
+        for name in ("_request_x_man", "_request_stock_backup", "_upload_userbot_backup",
+                     "_request_backup_man", "_send_all_media_with_bot", "_resume_userbot_delivery"):
+            load(name, self.ns)
+        key = f"test-{use_backup}"
+        data = dict(_request_id=key, _deadline=253402214400, items=[
+            dict(file_type="video", file_id=file_id, file_unique_id=file_id) for file_id in ("valid", "expired")
+        ])
+        output = StringIO()
+        with redirect_stdout(output), patch.dict(os.environ, USERBOT_ENABLED=str(use_backup)):
+            sent, skipped = await self.ns["_send_all_media_with_bot"](SimpleNamespace(from_user=None), data, 7, self.bot)
+            self.assertEqual(sent, ["delivered"])
+            self.assertEqual([item["_item_index"] for item in skipped], [2])
+            if use_backup:
+                self.assertEqual(skipped[0]["_delivery_state"], "waiting")
+                self.assertNotIn("資源取得失敗", output.getvalue())
+                await self.stores.close()
+                self.stores = await create_airport_stores(backend="sqlite", sqlite_path=self.path)
+                self.addAsyncCleanup(self.stores.close)
+                self.ns["received_media_store"] = self.stores.received_media
+                row = await self.stores.received_media.next_delivery(33, 44)
+                await self.ns["_resume_userbot_delivery"](self.ns["active_userbot"], row)
+        log = output.getvalue()
+        self.assertEqual(log.count("[TAKEOFF] 資源取得失敗"), 1)
+        self.assertIn(f"資源取得失敗 {key}.2", log)
+        expected = ["跑道使用原始 file_id 傳送", "file reference expired"]
+        if use_backup:
+            expected += ["停機坪查無備份位置", "塔台上傳遭拒", "沒有配置可用的機庫機器人"]
+        else:
+            self.assertNotIn("停機坪", log)
+            self.assertNotIn("機庫", log)
+        expected += ["第二制造厂回覆查無媒體", "原制造厂回覆查無媒體"]
+        history = log.split("已嘗試：")[1].splitlines()[0]
+        positions = [history.index(step) for step in expected]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("原制造厂回覆查無媒體", log.split("最後原因：")[1])

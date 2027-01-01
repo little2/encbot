@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
+from utils.airport_recovery_log import RecoveryLog
 
 
 class SendingBotTests(unittest.IsolatedAsyncioTestCase):
@@ -31,8 +32,8 @@ class SendingBotTests(unittest.IsolatedAsyncioTestCase):
             yield self.conn
 
         self.transaction = Mock(side_effect=transaction)
-        self.ns = dict(Bot=object, Message=object, Any=object, asyncio=asyncio,
-                       bot=self.bot, bot_name="", active_userbot=SimpleNamespace(client=self.client),
+        self.ns = dict(Bot=object, Message=object, Any=object, asyncio=asyncio, RecoveryLog=RecoveryLog,
+                       bot=self.bot, BOT_NAME="", active_userbot=SimpleNamespace(client=self.client),
                        database_stores=SimpleNamespace(_database=SimpleNamespace(transaction=self.transaction)),
                        app_now=lambda: SimpleNamespace(timestamp=lambda: 1234567890),
                        _telegram_call_with_retry=AsyncMock(),

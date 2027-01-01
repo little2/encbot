@@ -9,12 +9,14 @@ import unittest
 from unittest.mock import AsyncMock
 
 from utils.backup_scheduler import BackupScheduler
+from utils.airport_recovery_log import RecoveryLog
 
 SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 TREE = ast.parse(SOURCE.read_text())
 
 
 def load(names, namespace):
+    namespace.setdefault("RecoveryLog", RecoveryLog)
     nodes = [node for node in TREE.body
              if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), 'exec'), namespace)
@@ -25,7 +27,7 @@ class BackupScopeTests(unittest.IsolatedAsyncioTestCase):
         self.bot = SimpleNamespace(id=101, get_me=AsyncMock(return_value=SimpleNamespace(id=101, username='main')))
         self.ns = dict(asyncio=asyncio, Bot=object, secrets=secrets, nullcontext=nullcontext,
                        BACKUP_FORWARD_SEND_LOCK=asyncio.Lock(), RUNWAY_POLL_LOCKS={},
-                       BACKUP_MAN_REPLY_TIMEOUT_SECONDS=1, bot=self.bot, bot_name='main')
+                       BACKUP_MAN_REPLY_TIMEOUT_SECONDS=1, bot=self.bot, BOT_NAME='main')
         load({'_forward_userbot_media', '_runway_poll_lock'}, self.ns)
 
     async def test_main_bot_waiter_cannot_be_overwritten_by_another_forward(self):

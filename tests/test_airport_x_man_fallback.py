@@ -5,11 +5,13 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, call
+from utils.airport_recovery_log import RecoveryLog
 
 SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 
 
 def load(name, ns):
+    ns.setdefault("RecoveryLog", RecoveryLog)
     if name == '_request_x_man':
         ns.update(nullcontext=nullcontext, RUNWAY_POLL_LOCKS={})
         helper = next(n for n in ast.parse(SOURCE.read_text()).body

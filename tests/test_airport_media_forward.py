@@ -10,12 +10,14 @@ from unittest.mock import ANY, AsyncMock, call
 
 from tgfileid import TelegramFileId
 from utils.backup_scheduler import BackupScheduler
+from utils.airport_recovery_log import RecoveryLog
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "main_airport.py"
 
 
 def load_function(name, namespace):
+    namespace.setdefault("RecoveryLog", RecoveryLog)
     if name in {"_request_x_man", "_forward_userbot_media"}:
         namespace.setdefault("RUNWAY_POLL_LOCKS", {})
         namespace.setdefault("nullcontext", nullcontext)
@@ -113,7 +115,7 @@ class AirportMediaForwardTests(unittest.TestCase):
                 return response
             send = AsyncMock(side_effect=upload_file)
             request_x = AsyncMock(return_value="replacement")
-            ns = dict(asyncio=asyncio, bot=SimpleNamespace(id=101), bot_name="tower",
+            ns = dict(asyncio=asyncio, bot=SimpleNamespace(id=101), BOT_NAME="tower",
                       _send_media_with_bot=send, _request_x_man=request_x, _extract_media_unique_id=lambda m: m.uid,
                       received_media_store=store, TelegramAPIError=Rejected, TelegramEntityTooLarge=ValueError, TelegramNetworkError=ConnectionError,
                       TelegramServerError=ConnectionError, BACKUP_MAN_REPLY_TIMEOUT_SECONDS=0.005)
@@ -123,7 +125,7 @@ class AirportMediaForwardTests(unittest.TestCase):
             self.assertEqual(send.await_count, 0 if restarted or receipt_mode == "db" else 1 + expected_x)
             self.assertEqual(request_x.await_count, expected_x)
             if expected_x:
-                request_x.assert_awaited_once_with("unique", ns["bot"])
+                request_x.assert_awaited_once_with("unique", ns["bot"], report_progress=ANY, attempts=ANY)
             if receipt_mode in {"history", "unknown"}:
                 history.assert_awaited_once_with(101, "tower", "nonce", None, 10)
             if result:
@@ -215,7 +217,8 @@ class AirportMediaForwardTests(unittest.TestCase):
             "Bot": object,
             "Any": object,
             "bot": main_bot,
-            "bot_name": "main_bot",
+            "BOT_NAME": "main_bot",
+            "active_userbot": None,
             "SEND_BOT_CACHE": cache,
             "_send_all_media_with_bot": send_with_bot,
         }
@@ -243,7 +246,7 @@ class AirportMediaForwardTests(unittest.TestCase):
             send_media = AsyncMock(side_effect=responses)
             lock = asyncio.Lock()
 
-            async def request(*args):
+            async def request(*args, report_progress, attempts):
                 self.assertFalse(lock.locked())
                 return recovery_result
 
@@ -392,7 +395,7 @@ class AirportMediaForwardTests(unittest.TestCase):
                 "TelegramServerError": OSError, "TelegramFileId": TelegramFileId,
                 "TelegramBadRequest": BadRequest, "_send_media_with_bot": send_media,
                 "_normalize_receiver_chat_id": lambda value, **kwargs: value,
-                "_album_kind": lambda kind: None, "bot": bot_b, "bot_name": "main_bot",
+                "_album_kind": lambda kind: None, "bot": bot_b, "BOT_NAME": "main_bot",
                 "os": SimpleNamespace(getenv=lambda *args: "true"),
                 "BACKUP_FORWARD_SEND_LOCK": asyncio.Lock(), "BACKUP_MAN_REPLY_TIMEOUT_SECONDS": 0.01,
                 "_request_x_man": request_x, "_wait_for_userbot_media_with_bot": wait_for_d,
@@ -421,7 +424,7 @@ class AirportMediaForwardTests(unittest.TestCase):
             if b_has_file or storage_state == "stored":
                 request_x.assert_not_awaited()
             else:
-                request_x.assert_awaited_once_with(unique_id, bot_b)
+                request_x.assert_awaited_once_with(unique_id, bot_b, report_progress=ANY, attempts=ANY)
             if storage_state == "stored":
                 self.assertEqual(uploads, [])
                 forward.assert_awaited_once_with(
@@ -484,7 +487,7 @@ class AirportMediaForwardTests(unittest.TestCase):
                 self.assertEqual(file_id, "recovered-1")
                 return delivered
 
-            async def request(unique_id, active_bot):
+            async def request(unique_id, active_bot, *, report_progress, attempts):
                 self.assertIs(active_bot, sending_bot)
                 if not edit_fails:
                     text = notice.edit_text.await_args.args[0]

@@ -768,7 +768,7 @@ class _ReceivedMediaStore:
             return bool(row)
 
     async def record_recovery_progress(self, key, chat_id, message_id, total_items, outcome="pending"):
-        if outcome not in {"pending", "waiting", "sent", "failed", "uncertain"}:
+        if outcome not in {"pending", "waiting", "prepared", "sent", "failed", "uncertain"}:
             raise ValueError("Invalid recovery outcome")
         request_id = key.rsplit(".", 1)[0]
         async with self.database.transaction(write=True) as conn:
@@ -777,7 +777,7 @@ class _ReceivedMediaStore:
                     (recovery_id, request_id, notice_chat_id, notice_message_id, total_items, status)
                 VALUES ($1,$2,$3,$4,$5,$6)
                 ON CONFLICT(recovery_id) DO UPDATE SET status=excluded.status
-                WHERE media_recovery_progress.status IN ('pending','waiting')
+                WHERE media_recovery_progress.status IN ('pending','waiting','prepared')
                     AND excluded.status != 'pending'
             """, key, request_id, chat_id, message_id, total_items, outcome)
 
@@ -786,9 +786,10 @@ class _ReceivedMediaStore:
             row = await conn.fetchrow("""
                 SELECT MIN(notice_chat_id) AS notice_chat_id,
                     MIN(notice_message_id) AS notice_message_id, MAX(total_items) AS total_items,
+                    SUM(CASE WHEN status='prepared' THEN 1 ELSE 0 END) AS prepared,
                     SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS succeeded,
                     SUM(CASE WHEN status IN ('failed','uncertain') THEN 1 ELSE 0 END) AS failed,
-                    SUM(CASE WHEN status IN ('pending','waiting') THEN 1 ELSE 0 END) AS pending
+                    SUM(CASE WHEN status IN ('pending','waiting','prepared') THEN 1 ELSE 0 END) AS pending
                 FROM media_recovery_progress WHERE request_id=$1
             """, key.rsplit(".", 1)[0])
             return dict(row) if row and row["notice_message_id"] is not None else None

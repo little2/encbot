@@ -95,6 +95,10 @@ class AirportMediaForwardTests(unittest.TestCase):
             sent, skipped = await ns["_send_all_media_with_bot"](
                 SimpleNamespace(from_user=None), dict(items=items, no_forward=True), 123, runway)
             self.assertEqual(sent, expected)
+            edits = [call.args[0] for call in ns["bot"].send_message.return_value.edit_text.await_args_list]
+            sending = next(text for text in edits if "正在发送恢复后的相册" in text)
+            self.assertIn(f"已恢复并等待送达：{int(bool(replacement))} 班", sending)
+            self.assertNotIn("等待送达", edits[-1])
             self.assertEqual([item["_item_index"] for item in skipped], [] if len(expected) == size else [2])
             self.assertEqual(request.await_count, 1)
             self.assertEqual(request.await_args.args, ("uid-b", runway))

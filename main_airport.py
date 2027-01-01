@@ -2138,11 +2138,15 @@ async def _update_recovery_notice_from_store(key, stage, item_index=None):
 			current = f"第 {item_index}/{progress['total_items']} 班：{stage}" if item_index else stage
 			icon = "⏳" if item_index or progress["pending"] else ("⚠️" if progress["failed"] else "✅")
 			footer = "\n请勿重复申请" if item_index or progress["pending"] else ""
+			recovered = (
+				f"已恢复并等待送达：{progress['prepared']} 班" if item_index or progress["pending"]
+				else f"已恢复并送达：{progress['succeeded']} 班"
+			)
 			await bot.edit_message_text(
 				chat_id=progress["notice_chat_id"], message_id=progress["notice_message_id"],
 				text=(
 					f"{icon} 机场调度进度\n{current}\n"
-					f"已恢复并送达：{progress['succeeded']} 班；暂未恢复：{progress['failed']} 班"
+					f"{recovered}；暂未恢复：{progress['failed']} 班"
 					f"{footer}"
 				),
 			)
@@ -2889,7 +2893,7 @@ async def _send_all_media_with_bot(
 	recovery_failed = 0
 	last_recovery_text = ""
 
-	async def update_recovery_notice(stage: str, item_index: int | None = None) -> None:
+	async def update_recovery_notice(stage: str, item_index: int | None = None, *, album=None) -> None:
 		nonlocal last_recovery_text
 		if recovery_notice is None:
 			return
@@ -2898,11 +2902,16 @@ async def _send_all_media_with_bot(
 		):
 			return
 		current = f"第 {item_index}/{len(items)} 班：{stage}" if item_index else stage
-		footer = "\n请勿重复申请" if item_index else ""
-		icon = "⏳" if item_index else ("✅" if stage == "✅ 班机调度结束" and not recovery_failed else "⚠️")
+		in_progress = item_index is not None or album is not None
+		footer = "\n请勿重复申请" if in_progress else ""
+		icon = "⏳" if in_progress else ("✅" if stage == "✅ 班机调度结束" and not recovery_failed else "⚠️")
+		recovered = (
+			f"已恢复并等待送达：{len(album.prepared) if album else 0} 班" if in_progress
+			else f"已恢复并送达：{recovery_succeeded} 班"
+		)
 		text = (
 			f"{icon} 机场调度进度\n{current}\n"
-			f"已恢复并送达：{recovery_succeeded} 班；暂未恢复：{recovery_failed} 班"
+			f"{recovered}；暂未恢复：{recovery_failed} 班"
 			f"{footer}"
 		)
 		if text == last_recovery_text:
@@ -2977,7 +2986,7 @@ async def _send_all_media_with_bot(
 			await record_outcome(item, "pending")
 
 		async def report_progress(stage):
-			await update_recovery_notice(stage, int(item["_item_index"]))
+			await update_recovery_notice(stage, int(item["_item_index"]), album=album)
 
 		replacement = None
 		try:
@@ -3028,7 +3037,7 @@ async def _send_all_media_with_bot(
 			item_data["_album_file_id"] = replacement
 			album.prepared[item["_item_index"]] = item_data
 			await attempts.add("已取得相簿項目，等待整組傳送")
-			await record_outcome(item, "waiting")
+			await record_outcome(item, "prepared")
 			await report_progress("📚 已取回，等待相册一起发送")
 		elif replacement:
 			recovery_succeeded += 1
@@ -3091,7 +3100,7 @@ async def _send_all_media_with_bot(
 		try:
 			while group:
 				if album is not None:
-					await update_recovery_notice(f"📚 正在发送恢复后的相册（{len(group)} 项）")
+					await update_recovery_notice(f"📚 正在发送恢复后的相册（{len(group)} 项）", album=album)
 					unavailable = await album.claim(group)
 					for item in group:
 						if item["_item_index"] in unavailable:

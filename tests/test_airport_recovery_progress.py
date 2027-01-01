@@ -101,6 +101,7 @@ class RecoveryProgressTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f'暂未恢复：{int(refunded)} 班', text)
             if not refunded:
                 self.assertIn('等待送达确认', text)
+                self.assertIn('已恢复并等待送达：0 班', text)
                 self.assertNotIn('✅ 班机调度结束', text)
 
     async def test_background_delivery_uses_the_original_managed_runway(self):
@@ -309,6 +310,9 @@ class RecoveryProgressTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await store.next_delivery(33, 44))
             progress = await store.get_recovery_progress("flight.1")
             self.assertEqual(progress["succeeded"], 0)
+            self.assertEqual(progress["prepared"], len(media))
+            self.assertEqual(progress["pending"], len(media))
+            self.assertIn(f"已恢复并等待送达：{len(media)} 班", self.bot.edit_message_text.await_args.kwargs["text"])
             self.assertTrue(all(item["file_id"].startswith("runway-") for item in media))
             delivered.extend(item["file_unique_id"] for item in media)
             acknowledged = media[:-1] if short_receipt else media
@@ -346,6 +350,12 @@ class RecoveryProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stock.await_count, 9)
         self.assertEqual(runway.send_media_group.await_count, 2)
         self.assertEqual(delivered, list("123456789" if retry_succeeds else "256789"))
+        edits = [call.kwargs["text"] for call in self.bot.edit_message_text.await_args_list]
+        prepared = [text for text in edits if "已取回，等待相册一起发送" in text]
+        self.assertEqual(len(prepared), len(delivered))
+        for count, text in enumerate(prepared, 1):
+            self.assertIn(f"已恢复并等待送达：{count} 班", text)
+        self.assertNotIn("等待送达", edits[-1])
         self.assertEqual(len(sent), len(delivered) - int(short_receipt))
         self.assertEqual([uid for target, uid in requests if target == 22],
                          list("1234567893" if retry_succeeds else "123456789134"))
@@ -364,6 +374,7 @@ class RecoveryProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(jobs, [])
         self.assertEqual(user["expire_timestamp"], 1000 + len(skipped) * 5 * 60)
         progress = await store.get_recovery_progress("flight.1")
+        self.assertEqual(progress["prepared"], 0)
         self.assertEqual((progress["succeeded"], progress["failed"], progress["pending"]), (len(sent), len(skipped), 0))
 
     async def test_partial_album_receipt_identifies_only_the_unconfirmed_item(self):

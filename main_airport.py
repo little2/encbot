@@ -2170,14 +2170,14 @@ async def _update_recovery_notice_from_store(key, stage, item_index=None):
 			icon = "⏳" if item_index or progress["pending"] else ("⚠️" if progress["failed"] else "✅")
 			footer = "\n请勿重复申请" if item_index or progress["pending"] else ""
 			recovered = (
-				f"已恢复并等待送达：{progress['prepared']} 班" if item_index or progress["pending"]
-				else f"已恢复并送达：{progress['succeeded']} 班"
+				f"已备妥待送：{progress['prepared']} 班" if item_index or progress["pending"]
+				else f"已送达：{progress['succeeded']} 班"
 			)
 			await bot.edit_message_text(
 				chat_id=progress["notice_chat_id"], message_id=progress["notice_message_id"],
 				text=(
 					f"{icon} 机场调度进度\n{current}\n"
-					f"{recovered}；暂未恢复：{progress['failed']} 班"
+					f"{recovered}；\n暂未恢复：{progress['failed']} 班"
 					f"{footer}"
 				),
 			)

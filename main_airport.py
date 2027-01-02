@@ -2937,12 +2937,12 @@ async def _send_all_media_with_bot(
 		footer = "\n请勿重复申请" if in_progress else ""
 		icon = "⏳" if in_progress else ("✅" if stage == "✅ 班机调度结束" and not recovery_failed else "⚠️")
 		recovered = (
-			f"已恢复并等待送达：{len(album.prepared) if album else 0} 班" if in_progress
+			f"准备送达：{len(album.prepared) if album else 0} 班" if in_progress
 			else f"已恢复并送达：{recovery_succeeded} 班"
 		)
 		text = (
 			f"{icon} 机场调度进度\n{current}\n"
-			f"{recovered}；暂未恢复：{recovery_failed} 班"
+			f"{recovered}；\n暂未恢复：{recovery_failed} 班"
 			f"{footer}"
 		)
 		if text == last_recovery_text:

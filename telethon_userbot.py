@@ -27,6 +27,7 @@ class TelethonUserbot:
         self.account_user_id: int | None = None
         self.on_message = on_message
         self._upload_peer = None
+        self._bot_dialog_lock = asyncio.Lock()
         self.client.add_event_handler(self._handle_message, events.NewMessage(incoming=True))
 
     @staticmethod
@@ -64,7 +65,10 @@ class TelethonUserbot:
 
     @staticmethod
     def get_media_identity(event) -> tuple[str, int] | None:
-        media = getattr(event.message, "media", None)
+        return TelethonUserbot._media_identity(getattr(event.message, "media", None))
+
+    @staticmethod
+    def _media_identity(media) -> tuple[str, int] | None:
         if isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document):
             return "document", media.document.id
         if isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo):
@@ -148,15 +152,28 @@ class TelethonUserbot:
         *,
         source_username: str | None = None,
         receipt_tag: str | None = None,
+        require_media: bool = False,
+        reply_to_message_id: int | None = None,
     ) -> int:
         """Forward one stored Telegram message and return its destination message ID."""
         source_peer = await self._resolve_chat(int(source_chat_id), source_username)
         try:
-            forwarded = await self.client.forward_messages(
-                entity=destination,
-                messages=int(source_message_id),
-                from_peer=source_peer,
-            )
+            if require_media:
+                message = await self.client.get_messages(source_peer, ids=int(source_message_id))
+                if self._media_identity(getattr(message, "media", None)) is None:
+                    raise FileNotFoundError("Stored Telegram message has no media")
+            if reply_to_message_id is not None:
+                forwarded = await self.client.send_message(
+                    destination,
+                    file=message,
+                    reply_to=int(reply_to_message_id),
+                )
+            else:
+                forwarded = await self.client.forward_messages(
+                    entity=destination,
+                    messages=int(source_message_id),
+                    from_peer=source_peer,
+                )
         except (errors.MessageIdInvalidError, errors.MsgIdInvalidError) as exc:
             raise FileNotFoundError("Stored Telegram message was deleted or is invalid") from exc
         if isinstance(forwarded, (list, tuple)):
@@ -204,6 +221,15 @@ class TelethonUserbot:
         if not isinstance(account, types.User) or not account.bot:
             raise ValueError(f"@{bot_name.lstrip('@')} is not a bot")
         return account.id
+
+    async def start_bot_if_needed(self, bot_id: int, bot_name: str) -> bool:
+        """Send /start only when the bot's private chat has no message history."""
+        async with self._bot_dialog_lock:
+            peer = await self._resolve_chat(bot_id, bot_name)
+            if await self.client.get_messages(peer, limit=1):
+                return False
+            await self.client.send_message(peer, "/start")
+            return True
 
     async def ensure_bot_admin(self, chat_id: int, bot_id: int, bot_name: str) -> None:
         """Invite the application bot if needed and promote it in this chat."""

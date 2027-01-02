@@ -13,6 +13,25 @@ from utils.airport_async_stores import create_airport_stores
 
 
 class ControlPanelTests(unittest.IsolatedAsyncioTestCase):
+	async def test_private_chat_check_includes_admins_and_does_not_block_promotion(self):
+		admin = SimpleNamespace(status="administrator")
+		bot = SimpleNamespace(id=123, get_chat_member=AsyncMock(side_effect=[
+			admin, admin, SimpleNamespace(status="member"), admin, admin,
+		]))
+		resolve = AsyncMock(side_effect=[201, 202])
+		repair = AsyncMock()
+		start = AsyncMock(side_effect=[False, RuntimeError("history unavailable"), True])
+		result = await ControlPanel({}).check_bot_group_admin_permissions(
+			bot, "current_bot", [("TERMINAL_CHANNEL_ID", -10)], AsyncMock(), repair,
+			resolve_bot_id=resolve, start_bot_if_needed=start,
+			load_tower_usernames=AsyncMock(return_value=["@CURRENT_BOT", "first_bot", "second_bot", "FIRST_BOT"]),
+		)
+		self.assertEqual(start.await_args_list, [call(123, "current_bot"), call(201, "first_bot"), call(202, "second_bot")])
+		repair.assert_awaited_once_with(-10, 201, "first_bot")
+		self.assertEqual(result.count("航站管理员配置成功"), 3)
+		self.assertIn("塔台私聊检查失败] @first_bot", result)
+		self.assertIn("已向 @second_bot 发送 /start", result)
+
 	async def test_database_bots_are_added_to_current_terminal(self):
 		member = SimpleNamespace(status="member")
 		admin = SimpleNamespace(status="administrator")

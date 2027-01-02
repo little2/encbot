@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 from utils.backup_scheduler import BackupScheduler
 from utils.airport_recovery_log import RecoveryLog
+from utils.airport_factory import factory_targets
 
 SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 TREE = ast.parse(SOURCE.read_text())
@@ -17,6 +18,7 @@ TREE = ast.parse(SOURCE.read_text())
 
 def load(names, namespace):
     namespace.setdefault("RecoveryLog", RecoveryLog)
+    namespace.setdefault("factory_targets", factory_targets)
     nodes = [node for node in TREE.body
              if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), 'exec'), namespace)

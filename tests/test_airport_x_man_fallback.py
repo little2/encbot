@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, call
 from utils.airport_recovery_log import RecoveryLog
-from utils.airport_factory import FactoryRecovery
+from utils.airport_factory import FactoryRecovery, factory_targets, resolve_factory_id
 
 SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 
@@ -14,6 +14,8 @@ SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 def load(name, ns):
     ns.setdefault("RecoveryLog", RecoveryLog)
     ns.setdefault("FactoryRecovery", FactoryRecovery)
+    ns.setdefault("factory_targets", factory_targets)
+    ns.setdefault("resolve_factory_id", resolve_factory_id)
     if name == '_request_x_man':
         ns.update(nullcontext=nullcontext, RUNWAY_POLL_LOCKS={})
         helper = next(n for n in ast.parse(SOURCE.read_text()).body
@@ -28,6 +30,101 @@ def load(name, ns):
 
 
 class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_terminal_factories_used_after_both_numeric_factories(self):
+        names = ["dadobini736", "pofalana9649", "turesilo1975220"]
+        channels = {name: {"admin_bot": name} for name in names}
+        channels.update(duplicate={"admin_bot": " @DADOBINI736 "}, invalid=None)
+        for use_runway in (False, True):
+            with self.subTest(use_runway=use_runway):
+                tower = SimpleNamespace(id=100, send_message=AsyncMock())
+                runway = SimpleNamespace(id=200, send_message=AsyncMock(), get_updates=AsyncMock())
+                active = runway if use_runway else tower
+                ids = dict(zip(names, (31, 32, 33)))
+                client = SimpleNamespace(get_entity=AsyncMock(side_effect=lambda name: ids[name[1:]]),
+                                         get_peer_id=AsyncMock(side_effect=int))
+                ns = dict(asyncio=asyncio, Bot=object, Message=object, BaseFilter=object,
+                          bot=tower, active_userbot=SimpleNamespace(user_id=900, client=client), shadow_bot=None,
+                          SharedConfig=dict(x_man_bot_id="11", x_man_bot_id2=22, terminal_channels=channels),
+                          X_MAN_REQUEST_LOCK=asyncio.Lock(), X_MAN_REPLY_TIMEOUT_SECONDS=2,
+                          _get_x_man_reply_file_id=lambda msg, uid: msg.file_id)
+                handle = load("on_x_man_reply", ns)
+                reply_filter = load("XManReplyFilter", ns)()
+                load("_runway_messages", ns)
+                load("_wait_for_x_man_reply_with_bot", ns)
+                request = load("_request_x_man", ns)
+
+                async def send(target, uid):
+                    original = SimpleNamespace(message_id=500, text=uid)
+                    reply = SimpleNamespace(message_id=501, from_user=SimpleNamespace(id=target),
+                                            reply_to_message=original, file_id="found" if target == 33 else "na")
+                    if use_runway:
+                        runway.get_updates.return_value = [SimpleNamespace(update_id=target, message=reply)]
+                    else:
+                        self.assertTrue(await reply_filter(reply))
+                        await handle(reply)
+                    return original
+
+                active.send_message.side_effect = send
+                self.assertEqual(await request("uid", active), "found")
+                self.assertEqual(active.send_message.await_args_list, [call(i, "uid") for i in (22, 11, 31, 32, 33)])
+                self.assertEqual(client.get_entity.await_args_list, [call(f"@{name}") for name in names])
+
+    async def test_admin_lookup_without_userbot_skips_missing_self_and_duplicate_ids(self):
+        members = {"known": 22, "self": 100, "last": 33}
+        bot = SimpleNamespace(id=100, send_message=AsyncMock(), get_chat_administrators=AsyncMock(
+            return_value=[SimpleNamespace(user=SimpleNamespace(id=i, username=name.upper()))
+                          for name, i in members.items()]))
+        channels = {name: {"admin_bot": name, "chat_id": -1000} for name in ("22", "missing", "known", "self", "last")}
+        ns = dict(asyncio=asyncio, Bot=object, bot=bot, active_userbot=None, shadow_bot=None,
+                  SharedConfig={"terminal_channels": channels},
+                  X_MAN_REQUEST_LOCK=asyncio.Lock(), X_MAN_REPLY_TIMEOUT_SECONDS=1)
+        request = load("_request_x_man", ns)
+
+        async def send(target, uid):
+            ns["X_MAN_PENDING_REPLY"].set_result("found" if target == 33 else "na")
+            return SimpleNamespace(message_id=100)
+
+        bot.send_message.side_effect = send
+        self.assertEqual(await request("uid"), "found")
+        self.assertEqual(bot.send_message.await_args_list, [call(22, "uid"), call(33, "uid")])
+        bot.get_chat_administrators.assert_awaited_with(chat_id=-1000)
+
+    async def test_extra_factory_late_reply_is_routed_after_switch(self):
+        tower = SimpleNamespace()
+        recovery = FactoryRecovery()
+        recovery.watch(tower, 33, 50, "uid")
+        ns = dict(bot=tower, Message=object, BaseFilter=object, SharedConfig={},
+                  X_MAN_PENDING_REPLY=None, _get_x_man_reply_file_id=lambda msg, uid: "late-file")
+        reply_filter = load("XManReplyFilter", ns)()
+        handle = load("on_x_man_reply", ns)
+        original = SimpleNamespace(message_id=51, text="uid")
+        reply = SimpleNamespace(from_user=SimpleNamespace(id=33), reply_to_message=original)
+        self.assertFalse(await reply_filter(reply))
+        original.message_id = 50
+        self.assertTrue(await reply_filter(reply))
+        await handle(reply)
+        self.assertEqual(recovery.late_file_id, "late-file")
+        recovery.close()
+        self.assertFalse(await reply_filter(reply))
+
+    async def test_later_candidates_get_a_turn_within_backup_deadline(self):
+        bot = SimpleNamespace(id=100, send_message=AsyncMock())
+        channels = {str(i): {"admin_bot": str(i)} for i in (31, 32, 33)}
+        ns = dict(asyncio=asyncio, Bot=object, bot=bot, SharedConfig={"terminal_channels": channels},
+                  X_MAN_REQUEST_LOCK=asyncio.Lock(), X_MAN_REPLY_TIMEOUT_SECONDS=60)
+        request = load("_request_x_man", ns)
+
+        async def send(target, uid):
+            if target == 33:
+                ns["X_MAN_PENDING_REPLY"].set_result("found")
+            return SimpleNamespace(message_id=99)
+
+        bot.send_message.side_effect = send
+        deadline = asyncio.get_running_loop().time() + .6
+        async with asyncio.timeout_at(deadline):
+            self.assertEqual(await request("uid", deadline=deadline), "found")
+        self.assertEqual(bot.send_message.await_args_list, [call(i, "uid") for i in (31, 32, 33)])
+
     async def run_case(self, preferred_reply, fallback_reply='file', custom=False,
                        preferred=22, primary=11, backfill_error=False, report_progress=None):
         default = SimpleNamespace(send_message=AsyncMock(), forward_message=AsyncMock())
@@ -177,4 +274,4 @@ class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
         reply_filter = load('XManReplyFilter', ns)()
         for sender, expected in ((11, True), (22, True), (33, False)):
             self.assertEqual(await reply_filter(SimpleNamespace(
-                from_user=SimpleNamespace(id=sender))), expected)
+                from_user=SimpleNamespace(id=sender), reply_to_message=None)), expected)

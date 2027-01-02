@@ -15,7 +15,7 @@ from utils.airport_async_stores import create_airport_stores
 from utils.airport_album import AlbumRecovery
 from utils.backup_scheduler import BackupScheduler
 from utils.airport_recovery_log import RecoveryLog
-from utils.airport_factory import FactoryRecovery
+from utils.airport_factory import FactoryRecovery, factory_targets
 
 SOURCE = Path(__file__).resolve().parents[1] / 'main_airport.py'
 
@@ -24,6 +24,7 @@ def load(name, namespace):
     namespace.setdefault("AlbumRecovery", AlbumRecovery)
     namespace.setdefault("RecoveryLog", RecoveryLog)
     namespace.setdefault("FactoryRecovery", FactoryRecovery)
+    namespace.setdefault("factory_targets", factory_targets)
     node = next(n for n in ast.parse(SOURCE.read_text()).body
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
     node.decorator_list = []

@@ -54,6 +54,25 @@ class TelegramFileId:
     def _base64url_encode(value: bytes) -> str:
         return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
+    @classmethod
+    def is_media_unique_id(cls, text: str) -> bool:
+        """Recognize the Telegram web, photo and document keys used for media."""
+        if not text.startswith("A") or not text.isascii():
+            return False
+        try:
+            raw = cls._base64url_decode(text)
+        except ValueError:
+            return False
+        if cls._base64url_encode(raw) != text:
+            return False
+        payload = cls._rle_decode(raw)
+        kind = int.from_bytes(payload[:4], "little")
+        if kind == 0:
+            return len(payload) > 4 and raw.startswith(b"\x00\x04")
+        if kind == 1:  # Photo size key or legacy volume/local ID.
+            return len(payload) in (13, 16)
+        return kind == cls.UNIQUE_TYPE_DOCUMENT and len(payload) == 12
+
     @staticmethod
     def _rle_decode(data: bytes) -> bytes:
         result = bytearray()

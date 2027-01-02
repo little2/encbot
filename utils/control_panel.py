@@ -28,6 +28,7 @@ class ControlPanel:
 		shadow_bot: Bot | None = None,
 		resolve_bot_id: Callable[[str], Awaitable[int]] | None = None,
 		load_tower_usernames: Callable[[], Awaitable[Sequence[str]]] | None = None,
+		start_bot_if_needed: Callable[[int, str], Awaitable[bool]] | None = None,
 	) -> str:
 		control_panel_chat_id = self.config.get("control_channel")
 		notice_text = f"🔔 机器人名称: @{bot_name}\n"
@@ -71,6 +72,17 @@ class ControlPanel:
 				await self._promote_with_shadow_bot(shadow_bot, chat_id, target_id)
 			return await get_chat_member(lookup_bot, chat_id, target_id)
 
+		async def check_private_chat(target_id: int, target_name: str) -> None:
+			nonlocal notice_text
+			if start_bot_if_needed is None:
+				return
+			try:
+				if await start_bot_if_needed(target_id, target_name):
+					notice_text += f"✅[塔台私聊] 已向 @{target_name} 发送 /start。\n"
+			except Exception as exc:
+				notice_text += f"⚠️[塔台私聊检查失败] @{target_name}：{exc}\n"
+
+		await check_private_chat(bot.id, bot_name)
 		for setting_name, chat_id in groups:
 			if chat_id == 0:
 				print(
@@ -138,6 +150,7 @@ class ControlPanel:
 							target_id = bot.id
 						elif resolve_bot_id is not None:
 							target_id = await resolve_bot_id(target_name)
+							await check_private_chat(target_id, target_name)
 						else:
 							raise RuntimeError("userbot 未启用，无法解析塔台机器人用户名并邀请入群")
 						member = await get_bot_status(terminal_chat_id, target_id, target_name)

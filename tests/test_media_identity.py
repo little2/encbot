@@ -69,6 +69,8 @@ class MediaIdentityTests(unittest.TestCase):
                 file_id = base64.urlsafe_b64encode(_rle_encode(raw)).decode().rstrip("=")
                 expected = base64.urlsafe_b64encode(_rle_encode(expected_key)).decode().rstrip("=")
                 self.assertEqual(TelegramFileId.file_id_to_unique_id(file_id), expected)
+                self.assertTrue(TelegramFileId.is_media_unique_id(expected))
+                self.assertFalse(TelegramFileId.is_media_unique_id(file_id))
 
     def test_decodes_document_with_new_file_id_subversion(self):
         self.assertEqual(

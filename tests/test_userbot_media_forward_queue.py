@@ -5,10 +5,13 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
+from telethon import types
 from telethon.errors import FloodWaitError
 
+from telethon_userbot import TelethonUserbot
+from tgfileid import TelegramFileId
 from utils.airport_async_stores import create_airport_stores
 from utils.userbot_media_forward import PrivateMediaForwardQueue
 
@@ -120,6 +123,76 @@ class PrivateMediaForwardQueueTests(unittest.IsolatedAsyncioTestCase):
         await namespace["_on_userbot_message"](event)
         self.assertEqual(self.forwarder.queue.qsize(), 1)
         store.complete_backup.assert_awaited_once_with(job, 10, 1)
+
+
+class PrivateMediaRequestTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = Path(__file__).resolve().parents[1] / "main_airport.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        handler = next(node for node in tree.body if getattr(node, "name", None) == "_on_userbot_message")
+        cls.handler_code = compile(ast.Module(body=[handler], type_ignores=[]), str(source), "exec")
+
+    def setUp(self):
+        self.uid = TelegramFileId.document_unique_id(987654321)
+        self.store = SimpleNamespace(get_backup_locations=AsyncMock(return_value=[]))
+        userbot = TelethonUserbot.__new__(TelethonUserbot)
+        userbot.user_id = 55
+        self.client = userbot.client = SimpleNamespace(
+            get_input_entity=AsyncMock(side_effect=lambda chat_id: chat_id),
+            get_messages=AsyncMock(), forward_messages=AsyncMock(return_value=SimpleNamespace(id=80)),
+            send_message=AsyncMock(return_value=SimpleNamespace(id=80)),
+        )
+        ns = dict(TelegramFileId=TelegramFileId, bot=SimpleNamespace(id=10), BOT_NAME="tower",
+                  active_userbot=userbot, received_media_store=self.store)
+        exec(self.handler_code, ns)
+        self.handle = ns["_on_userbot_message"]
+        self.event = SimpleNamespace(id=1, is_private=True, sender_id=22, input_chat=types.InputPeerUser(22, 500),
+                                     message=SimpleNamespace(media=None, raw_text=f" {self.uid}\n"), reply=AsyncMock())
+
+    async def test_private_request_forwards_first_available_copy_to_sender(self):
+        self.store.get_backup_locations.return_value = [(10, 40), (12, 41), (13, 42), (14, 43)]
+        document = types.Document(id=987654321, access_hash=1, file_reference=b"", date=None,
+                                  mime_type="video/mp4", size=50, dc_id=1, attributes=[])
+        self.client.get_messages.side_effect = [
+            None, SimpleNamespace(media=None),
+            SimpleNamespace(id=42, media=types.MessageMediaDocument(document=document)),
+        ]
+        await self.handle(self.event)
+        self.store.get_backup_locations.assert_awaited_once_with(self.uid, 55)
+        self.assertEqual(self.client.get_messages.await_args_list, [call(10, ids=40), call(12, ids=41), call(13, ids=42)])
+        self.client.send_message.assert_awaited_once()
+        send_args = self.client.send_message.await_args
+        self.assertEqual(send_args.args[0], self.event.input_chat)
+        self.assertEqual(send_args.kwargs["reply_to"], self.event.id)
+        self.assertEqual(send_args.kwargs["file"].id, 42)
+        self.client.forward_messages.assert_not_awaited()
+        self.event.reply.assert_not_awaited()
+
+    async def test_missing_id_or_deleted_media_replies_to_request(self):
+        for locations in ([], [(10, 40)]):
+            with self.subTest(locations=locations):
+                self.store.get_backup_locations.return_value = locations
+                self.client.get_messages.return_value = None
+                await self.handle(self.event)
+                self.event.reply.assert_awaited_once_with("不存在")
+                self.event.reply.reset_mock()
+        self.client.forward_messages.assert_not_awaited()
+
+    async def test_network_error_does_not_report_missing_media(self):
+        self.store.get_backup_locations.return_value = [(10, 40)]
+        self.client.get_messages.side_effect = ConnectionError("offline")
+        with self.assertLogs("utils.userbot_media_forward", level="ERROR"):
+            await self.handle(self.event)
+        self.event.reply.assert_awaited_once_with("暫時無法取得媒體，請稍後再試")
+
+    async def test_group_text_commands_and_ordinary_private_text_are_ignored(self):
+        for private, text in ((False, self.uid), (True, "/start"), (True, "Hello"), (True, "請傳 " + self.uid)):
+            self.event.is_private = private
+            self.event.message.raw_text = text
+            await self.handle(self.event)
+        self.store.get_backup_locations.assert_not_awaited()
+        self.event.reply.assert_not_awaited()
 
 
 class StockDestinationTests(unittest.IsolatedAsyncioTestCase):

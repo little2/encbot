@@ -41,7 +41,7 @@ from utils.bot_cache import BotCache
 from utils.backup_scheduler import BackupScheduler
 from utils.airport_album import AlbumRecovery
 from utils.airport_recovery_log import RecoveryLog
-from utils.airport_factory import FactoryRecovery
+from utils.airport_factory import FactoryRecovery, factory_targets, resolve_factory_id
 from utils.async_locks import TaskReentrantLock
 
 BOT_CACHE_MAX_SIZE = 5
@@ -1659,7 +1659,7 @@ async def _wait_for_userbot_media_with_bot(active_bot, file_unique_id, userbot_i
 async def _request_x_man(
 	file_unique_id: str,
 	sending_bot: Bot | None = None,
-	*, report_progress=None, attempts=None, recovery=None,
+	*, report_progress=None, attempts=None, recovery=None, deadline=None,
 ) -> str | None:
 	global X_MAN_PENDING_REPLY
 	global X_MAN_PENDING_REQUEST_MESSAGE_ID, X_MAN_PENDING_FILE_UNIQUE_ID
@@ -1685,7 +1685,7 @@ async def _request_x_man(
 	active_bot = sending_bot if sending_bot is not None else bot
 	primary_id = int(SharedConfig.get("x_man_bot_id", 0) or 0)
 	preferred_id = int(SharedConfig.get("x_man_bot_id2", 0) or 0)
-	targets = list(dict.fromkeys(target for target in (preferred_id, primary_id) if target > 0))
+	targets = factory_targets(preferred_id, primary_id, SharedConfig.get("terminal_channels"))
 	if not targets:
 		await attempts.add("查詢製造廠設定", "沒有配置製造廠")
 		print("[X_MAN] no X_MAN bot is configured", flush=True)
@@ -1694,14 +1694,43 @@ async def _request_x_man(
 
 	await report("⏳ 等候制造厂请求通道")
 	reply_lock = _runway_poll_lock(active_bot) if active_bot is not bot else nullcontext()
+	target_no = 0
 	async with X_MAN_REQUEST_LOCK, reply_lock:
+		loop = asyncio.get_running_loop()
+		tried_ids = set()
 		preferred_failed = False
-		for target_id in targets:
+		for index, (target, channel_ids) in enumerate(targets.items()):
+			target_no = index + 1
 			if recovery and recovery.late_file_id:
 				return await use_late_reply()
-			factory = "第二制造厂" if target_id == preferred_id else "原制造厂"
-			if preferred_failed:
-				await report("🔄 切换至原制造厂")
+			timeout = X_MAN_REPLY_TIMEOUT_SECONDS
+			if deadline is not None:
+				remaining = max(0, deadline - loop.time())
+				timeout = min(timeout, remaining / (len(targets) - index))
+			attempt_deadline = loop.time() + timeout
+			if isinstance(target, str):
+				try:
+					target_id = await asyncio.wait_for(
+						resolve_factory_id(target, channel_ids, active_userbot, (bot, shadow_bot)),
+						timeout=min(10, timeout),
+					)
+				except Exception as exc:
+					await attempts.add(f"解析製造廠 @{target} 失敗", exc)
+					await report(f"⚠️ 无法解析制造厂 @{target}，跳过")
+					continue
+			else:
+				target_id = target
+			if target_id in tried_ids or target_id == getattr(active_bot, "id", None):
+				continue
+			if target_id == preferred_id:
+				factory = f"第二制造厂({target_no})"
+			elif target_id == primary_id:
+				factory = f"原制造厂({target_no})"
+			else:
+				factory = f"制造厂({target_no})" if isinstance(target, str) else f"制造厂({target_no})"
+			if tried_ids:
+				await report(f"🔄 切换至{factory}")
+			tried_ids.add(target_id)
 			pending_reply = asyncio.get_running_loop().create_future()
 			X_MAN_PENDING_REPLY = pending_reply if active_bot is bot else None
 			if recovery:
@@ -1714,16 +1743,17 @@ async def _request_x_man(
 			try:
 				await attempts.add(f"向{factory}請求媒體")
 				await report(f"🛠 向{factory}请求媒体")
-				request_message = await active_bot.send_message(target_id, file_unique_id)
-				X_MAN_PENDING_REQUEST_MESSAGE_ID = request_message.message_id
-				await report(f"📡 等待{factory}回复（最多 {X_MAN_REPLY_TIMEOUT_SECONDS} 秒）")
-				if active_bot is bot:
-					reply_file_id = await asyncio.wait_for(pending_reply, timeout=X_MAN_REPLY_TIMEOUT_SECONDS)
-				else:
-					reply_file_id = await _wait_for_x_man_reply_with_bot(
-						active_bot, request_message.message_id, file_unique_id, target_id,
-						recovery=recovery,
-					)
+				async with asyncio.timeout_at(attempt_deadline):
+					request_message = await active_bot.send_message(target_id, file_unique_id)
+					X_MAN_PENDING_REQUEST_MESSAGE_ID = request_message.message_id
+					await report(f"📡 等待{factory}回复（最多 {timeout:.0f} 秒）")
+					if active_bot is bot:
+						reply_file_id = await pending_reply
+					else:
+						reply_file_id = await _wait_for_x_man_reply_with_bot(
+							active_bot, request_message.message_id, file_unique_id, target_id,
+							recovery=recovery,
+						)
 
 				if recovery and recovery.late_file_id:
 					return await use_late_reply()
@@ -1749,7 +1779,7 @@ async def _request_x_man(
 				timed_out = True
 				if recovery:
 					recovery.watch(active_bot, target_id, X_MAN_PENDING_REQUEST_MESSAGE_ID, file_unique_id)
-				await attempts.add(f"{factory}在 {X_MAN_REPLY_TIMEOUT_SECONDS} 秒內未完成請求")
+				await attempts.add(f"{factory}在 {timeout:.0f} 秒內未完成請求")
 				print(f"[X_MAN] reply timed out: bot={target_id} file_unique_id={file_unique_id}", flush=True)
 				await report(f"⌛ {factory}回复超时")
 			except asyncio.CancelledError:
@@ -1941,7 +1971,8 @@ async def _upload_userbot_backup(userbot, job, report, *, attempts=None, recover
 		await report("🛠 联系制造厂")
 		try:
 			replacement = await asyncio.wait_for(
-				_request_x_man(uid, bot, report_progress=report, attempts=attempts, recovery=recovery),
+				_request_x_man(uid, bot, report_progress=report, attempts=attempts, recovery=recovery,
+				               deadline=factory_deadline),
 				timeout=factory_deadline - asyncio.get_running_loop().time(),
 			)
 		except TimeoutError:
@@ -8467,7 +8498,14 @@ class XManReplyFilter(BaseFilter):
 			return False
 		x_man_bot_id = int(SharedConfig.get("x_man_bot_id", 0) or 0)
 		x_man_bot_id2 = int(SharedConfig.get("x_man_bot_id2", 0) or 0)
-		return int(message.from_user.id) in {target for target in (x_man_bot_id, x_man_bot_id2) if target > 0}
+		sender_id = int(message.from_user.id)
+		if sender_id in (x_man_bot_id, x_man_bot_id2):
+			return True
+		if not message.reply_to_message:
+			return False
+		if X_MAN_PENDING_REPLY is not None and sender_id == X_MAN_PENDING_BOT_ID:
+			return True
+		return FactoryRecovery.pending_request(bot, message) is not None
 
 
 def _get_x_man_reply_file_id(message: Message, expected_uid: str | None = None) -> str | None:
@@ -10679,6 +10717,7 @@ async def _check_bot_group_admin_permissions() -> str:
 		shadow_bot=shadow_bot,
 		resolve_bot_id=active_userbot.resolve_bot_id if active_userbot and active_userbot.user_id else None,
 		load_tower_usernames=database_stores.list_active_tower_usernames,
+		start_bot_if_needed=active_userbot.start_bot_if_needed if active_userbot and active_userbot.user_id else None,
 	)
 
 
@@ -10793,17 +10832,23 @@ async def _get_stock_forward_destination() -> str:
 
 
 async def _on_userbot_message(event) -> None:
-	"""Persist late C receipts even after the request handler has timed out."""
-	# Temporary automatic-storyboard copies are handled by observe_bot_upload.
-	# Keep them out of stock forwarding and received_media backup bookkeeping.
-	if (
-		event.is_private and event.sender_id == bot.id
-		and str(getattr(event.message, "raw_text", "") or "").startswith("storyboard:")
-	):
+	"""Serve private media requests and record incoming backup copies."""
+	if not event.is_private:
+		return
+	# Temporary storyboard copies have their own receipt listener.
+	if event.sender_id == bot.id and str(event.message.raw_text or "").startswith("storyboard:"):
+		return
+	if event.message.media is None:
+		file_unique_id = (event.message.raw_text or "").strip()
+		if TelegramFileId.is_media_unique_id(file_unique_id) and active_userbot and active_userbot.user_id:
+			from utils.userbot_media_forward import reply_with_stored_media
+			await reply_with_stored_media(
+				event, file_unique_id, active_userbot, received_media_store, bot.id, BOT_NAME,
+			)
 		return
 	if userbot_stock_forward_queue is not None:
 		userbot_stock_forward_queue.enqueue(event)
-	if not event.is_private or event.chat_id is None or event.message.media is None:
+	if event.chat_id is None:
 		return
 	userbot_id = getattr(active_userbot, "user_id", None)
 	if not userbot_id:
@@ -11038,20 +11083,20 @@ async def main() -> None:
 		if os.getenv("USERBOT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}:
 			from telethon_userbot import TelethonUserbot
 			from utils.userbot_media_forward import PrivateMediaForwardQueue
-			userbot = TelethonUserbot.from_env(_on_userbot_message)
-			active_userbot = userbot
-
 			userbot_ready = asyncio.Event()
 			main_ready = asyncio.Event()
+
+			async def on_userbot_message(event) -> None:
+				await main_ready.wait()
+				await _on_userbot_message(event)
+
+			userbot = TelethonUserbot.from_env(on_userbot_message)
+			active_userbot = userbot
 
 			async def on_userbot_ready() -> None:
 				userbot_ready.set()
 				await main_ready.wait()
 				await _prepare_airport_groups()
-				try:
-					await userbot.client.send_message(f"@{BOT_NAME}", "/start")
-				except Exception as exc:
-					print(f"[USERBOT] 启动通知失败: {exc}", flush=True)
 
 			async def run_userbot() -> None:
 				await userbot.run_until_shutdown(

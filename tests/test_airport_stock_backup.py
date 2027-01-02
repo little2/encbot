@@ -156,7 +156,7 @@ class AirportStockBackupTests(unittest.IsolatedAsyncioTestCase):
                 self.send.side_effect = send
                 result = await self.ns["_upload_userbot_backup"](self.userbot, self.job, AsyncMock())
                 self.assertEqual(result, (101, 88))
-                self.request_x.assert_awaited_once_with("unique", self.bot, report_progress=ANY, attempts=ANY, recovery=None)
+                self.request_x.assert_awaited_once_with("unique", self.bot, report_progress=ANY, attempts=ANY, recovery=None, deadline=ANY)
                 self.store.complete_backup.assert_awaited_once_with(self.job, 101, 88)
 
     async def test_stock_timeout_uses_history_receipt(self):

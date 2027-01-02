@@ -14,6 +14,37 @@ from utils.chat_membership import BotKickedError, UserbotRestrictedError
 
 
 class TelethonUserbotTests(unittest.TestCase):
+    def test_first_private_chat_sends_start_once_across_concurrent_checks(self):
+        async def run_case():
+            history = []
+            peer = types.InputPeerUser(201, 999)
+
+            async def send(destination, text):
+                await asyncio.sleep(0)
+                history.append(text)
+
+            with patch.object(telethon_userbot, "TelegramClient"):
+                userbot = TelethonUserbot(1, "hash", "./test.session", AsyncMock())
+            userbot.client.get_input_entity = AsyncMock(return_value=peer)
+            userbot.client.get_messages = AsyncMock(side_effect=lambda *args, **kwargs: history.copy())
+            userbot.client.send_message = AsyncMock(side_effect=send)
+            results = await asyncio.gather(
+                userbot.start_bot_if_needed(201, "tower_bot"),
+                userbot.start_bot_if_needed(201, "tower_bot"),
+            )
+            self.assertCountEqual(results, [True, False])
+            userbot.client.send_message.assert_awaited_once_with(peer, "/start")
+            userbot.client.get_messages.assert_awaited_with(peer, limit=1)
+
+            history[:] = ["an earlier private message"]
+            self.assertFalse(await userbot.start_bot_if_needed(201, "tower_bot"))
+            userbot.client.get_messages.side_effect = ConnectionError("offline")
+            with self.assertRaises(ConnectionError):
+                await userbot.start_bot_if_needed(201, "tower_bot")
+            userbot.client.send_message.assert_awaited_once()
+
+        asyncio.run(run_case())
+
     def test_configured_bot_username_resolves_to_verified_bot_id(self):
         userbot = TelethonUserbot.__new__(TelethonUserbot)
         userbot.client = SimpleNamespace(get_entity=AsyncMock(return_value=types.User(id=201, bot=True)))
@@ -85,6 +116,39 @@ class TelethonUserbotTests(unittest.TestCase):
             messages=456,
             from_peer=-100123,
         )
+
+    def test_forward_stored_message_can_reply_to_original_request_with_media(self):
+        userbot = TelethonUserbot.__new__(TelethonUserbot)
+        document = types.Document(id=987, access_hash=1, file_reference=b"", date=None,
+                                 mime_type="video/mp4", size=50, dc_id=1, attributes=[])
+        source_message = SimpleNamespace(
+            id=456,
+            media=types.MessageMediaDocument(document=document),
+        )
+        userbot.client = SimpleNamespace(
+            get_input_entity=AsyncMock(return_value=-100123),
+            get_messages=AsyncMock(return_value=source_message),
+            forward_messages=AsyncMock(),
+            send_message=AsyncMock(return_value=SimpleNamespace(id=988)),
+        )
+
+        result = asyncio.run(
+            userbot.forward_stored_message(
+                -100123,
+                456,
+                "@receiving_bot",
+                require_media=True,
+                reply_to_message_id=123,
+            )
+        )
+
+        self.assertEqual(result, 988)
+        userbot.client.send_message.assert_awaited_once_with(
+            "@receiving_bot",
+            file=source_message,
+            reply_to=123,
+        )
+        userbot.client.forward_messages.assert_not_awaited()
 
     def test_group_member_ids_exclude_bots_deleted_accounts_and_duplicates(self):
         async def run_case():

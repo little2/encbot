@@ -12,7 +12,7 @@ from tgfileid import TelegramFileId
 from utils.airport_album import AlbumRecovery
 from utils.backup_scheduler import BackupScheduler
 from utils.airport_recovery_log import RecoveryLog
-from utils.airport_factory import FactoryRecovery
+from utils.airport_factory import FactoryRecovery, factory_targets
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "main_airport.py"
@@ -22,6 +22,7 @@ def load_function(name, namespace):
     namespace.setdefault("AlbumRecovery", AlbumRecovery)
     namespace.setdefault("RecoveryLog", RecoveryLog)
     namespace.setdefault("FactoryRecovery", FactoryRecovery)
+    namespace.setdefault("factory_targets", factory_targets)
     if name in {"_request_x_man", "_forward_userbot_media"}:
         namespace.setdefault("RUNWAY_POLL_LOCKS", {})
         namespace.setdefault("nullcontext", nullcontext)
@@ -195,7 +196,7 @@ class AirportMediaForwardTests(unittest.TestCase):
             self.assertEqual(send.await_count, 0 if restarted or receipt_mode == "db" else 1 + expected_x)
             self.assertEqual(request_x.await_count, expected_x)
             if expected_x:
-                request_x.assert_awaited_once_with("unique", ns["bot"], report_progress=ANY, attempts=ANY, recovery=None)
+                request_x.assert_awaited_once_with("unique", ns["bot"], report_progress=ANY, attempts=ANY, recovery=None, deadline=ANY)
             if receipt_mode in {"history", "unknown"}:
                 history.assert_awaited_once_with(101, "tower", "nonce", None, 10)
             if result:
@@ -494,7 +495,7 @@ class AirportMediaForwardTests(unittest.TestCase):
             if b_has_file or storage_state == "stored":
                 request_x.assert_not_awaited()
             else:
-                request_x.assert_awaited_once_with(unique_id, bot_b, report_progress=ANY, attempts=ANY, recovery=ANY)
+                request_x.assert_awaited_once_with(unique_id, bot_b, report_progress=ANY, attempts=ANY, recovery=ANY, deadline=ANY)
             if storage_state == "stored":
                 self.assertEqual(uploads, [])
                 forward.assert_awaited_once_with(

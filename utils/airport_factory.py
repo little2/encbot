@@ -3,7 +3,55 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
+
+
+def factory_targets(preferred_id, primary_id, terminal_channels):
+    """Keep configured order and the channels that can identify each private account."""
+    targets = {target: [] for target in (preferred_id, primary_id) if target > 0}
+    if not isinstance(terminal_channels, dict):
+        return targets
+    for channel in terminal_channels.values():
+        if not isinstance(channel, dict):
+            continue
+        name = str(channel.get("admin_bot") or "").strip().removeprefix("@").lower()
+        if re.fullmatch(r"[0-9]+", name):
+            target = int(name)
+            if target > 0:
+                targets.setdefault(target, [])
+        elif re.fullmatch(r"[a-z][a-z0-9_]*", name):
+            channels = targets.setdefault(name, [])
+            chat_id = channel.get("chat_id")
+            if chat_id and chat_id not in channels:
+                channels.append(chat_id)
+    return targets
+
+
+async def resolve_factory_id(username, channel_ids, userbot, lookup_bots):
+    """Resolve bot or user accounts to the numeric ID used by incoming messages."""
+    last_error = None
+    if userbot is not None and userbot.user_id:
+        try:
+            peer = await userbot.client.get_entity(f"@{username}")
+            peer_id = await userbot.client.get_peer_id(peer)
+            if peer_id > 0:
+                return peer_id
+        except Exception as exc:
+            last_error = exc
+    for channel_id in channel_ids:
+        for lookup_bot in lookup_bots:
+            if lookup_bot is None:
+                continue
+            try:
+                admins = await lookup_bot.get_chat_administrators(chat_id=channel_id)
+            except Exception as exc:
+                last_error = exc
+                continue
+            for admin in admins:
+                if (admin.user.username or "").lower() == username:
+                    return admin.user.id
+    raise ValueError(f"無法取得製造廠 @{username} 的私人帳號 ID") from last_error
 
 
 @dataclass(eq=False)
@@ -53,16 +101,22 @@ class FactoryRecovery:
         self._requests.append((requests, key))
 
     @staticmethod
-    def capture(active_bot, message, extract_file_id):
+    def pending_request(active_bot, message):
         requests = getattr(active_bot, "_airport_late_requests", None)
         if not requests or not message.from_user or not message.reply_to_message:
             return None
         original = message.reply_to_message
         uid = str(original.text or original.caption or "").strip()
         key = (message.from_user.id, original.message_id, uid)
-        item = requests.get(key)
+        return requests.get(key)
+
+    @classmethod
+    def capture(cls, active_bot, message, extract_file_id):
+        item = cls.pending_request(active_bot, message)
         if item is None:
             return None
+        original = message.reply_to_message
+        uid = str(original.text or original.caption or "").strip()
         file_id = extract_file_id(message, uid)
         if file_id and file_id != "na" and not item.late_file_id:
             item.late_file_id = file_id

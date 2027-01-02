@@ -30,7 +30,7 @@ def load(name, ns):
 
 
 class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
-    async def test_terminal_factories_used_after_both_numeric_factories(self):
+    async def test_terminal_factories_used_after_preferred_before_primary(self):
         names = ["dadobini736", "pofalana9649", "turesilo1975220"]
         channels = {name: {"admin_bot": name} for name in names}
         channels.update(duplicate={"admin_bot": " @DADOBINI736 "}, invalid=None)
@@ -66,7 +66,7 @@ class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
 
                 active.send_message.side_effect = send
                 self.assertEqual(await request("uid", active), "found")
-                self.assertEqual(active.send_message.await_args_list, [call(i, "uid") for i in (22, 11, 31, 32, 33)])
+                self.assertEqual(active.send_message.await_args_list, [call(i, "uid") for i in (22, 31, 32, 33, 11)])
                 self.assertEqual(client.get_entity.await_args_list, [call(f"@{name}") for name in names])
 
     async def test_admin_lookup_without_userbot_skips_missing_self_and_duplicate_ids(self):
@@ -126,11 +126,13 @@ class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.send_message.await_args_list, [call(i, "uid") for i in (31, 32, 33)])
 
     async def run_case(self, preferred_reply, fallback_reply='file', custom=False,
-                       preferred=22, primary=11, backfill_error=False, report_progress=None):
+                       preferred=22, primary=11, backfill_error=False, report_progress=None,
+                       terminal_channels=None):
         default = SimpleNamespace(send_message=AsyncMock(), forward_message=AsyncMock())
         active = SimpleNamespace(id=202, send_message=AsyncMock(), forward_message=AsyncMock()) if custom else default
         ns = dict(asyncio=asyncio, Bot=object, Message=object, bot=default,
-                  SharedConfig={'x_man_bot_id': primary, 'x_man_bot_id2': preferred},
+                  SharedConfig={'x_man_bot_id': primary, 'x_man_bot_id2': preferred,
+                                'terminal_channels': terminal_channels},
                   X_MAN_REQUEST_LOCK=asyncio.Lock(), X_MAN_REPLY_TIMEOUT_SECONDS=.005,
                   _get_x_man_reply_file_id=lambda message, uid: message.file_id)
         handler = load('on_x_man_reply', ns)
@@ -180,6 +182,17 @@ class XManFallbackTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result, 'file')
                     self.assertEqual(active.send_message.await_args_list, [call(22, 'uid'), call(11, 'uid')])
                     active.forward_message.assert_awaited_once_with(chat_id=22, from_chat_id=11, message_id=200)
+
+    async def test_terminal_success_backfills_media(self):
+        channels = {'terminal': {'admin_bot': '33', 'chat_id': -100}}
+        for custom in (False, True):
+            with self.subTest(custom=custom):
+                result, active = await self.run_case(
+                    'na', custom=custom, primary=11, terminal_channels=channels,
+                )
+                self.assertEqual(result, 'file')
+                self.assertEqual(active.send_message.await_args_list, [call(22, 'uid'), call(33, 'uid')])
+                active.forward_message.assert_awaited_once_with(chat_id=22, from_chat_id=33, message_id=200)
 
     async def test_backfill_error_keeps_successful_result(self):
         result, _ = await self.run_case('na', backfill_error=True)

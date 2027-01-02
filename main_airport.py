@@ -1757,11 +1757,11 @@ async def _request_x_man(
 
 				if recovery and recovery.late_file_id:
 					return await use_late_reply()
-				# 若第二个失败、原机器人成功，会额外将收到的媒体转发给 x_man_bot_id2
+				# 若第二个失败、原机器人或终端频道成功，会额外将收到的媒体转发给 x_man_bot_id2
 				if reply_file_id and reply_file_id != "na":
 					await attempts.add(f"{factory}已返回媒體")
 					await report(f"✅ {factory}已返回媒体")
-					if preferred_failed and target_id == primary_id and X_MAN_REPLY_MESSAGE_ID is not None:
+					if preferred_failed and target_id != preferred_id and X_MAN_REPLY_MESSAGE_ID is not None:
 						try:
 							await report("📦 向第二制造厂补发媒体")
 							await asyncio.wait_for(active_bot.forward_message(

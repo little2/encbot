@@ -9,8 +9,12 @@ from dataclasses import dataclass, field
 
 def factory_targets(preferred_id, primary_id, terminal_channels):
     """Keep configured order and the channels that can identify each private account."""
-    targets = {target: [] for target in (preferred_id, primary_id) if target > 0}
+    targets = {}
+    if preferred_id > 0:
+        targets[preferred_id] = []
     if not isinstance(terminal_channels, dict):
+        if primary_id > 0:
+            targets.setdefault(primary_id, [])
         return targets
     for channel in terminal_channels.values():
         if not isinstance(channel, dict):
@@ -18,13 +22,15 @@ def factory_targets(preferred_id, primary_id, terminal_channels):
         name = str(channel.get("admin_bot") or "").strip().removeprefix("@").lower()
         if re.fullmatch(r"[0-9]+", name):
             target = int(name)
-            if target > 0:
+            if target > 0 and target not in (preferred_id, primary_id):
                 targets.setdefault(target, [])
         elif re.fullmatch(r"[a-z][a-z0-9_]*", name):
             channels = targets.setdefault(name, [])
             chat_id = channel.get("chat_id")
             if chat_id and chat_id not in channels:
                 channels.append(chat_id)
+    if primary_id > 0:
+        targets.setdefault(primary_id, [])
     return targets
 
 

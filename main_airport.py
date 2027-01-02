@@ -1672,6 +1672,12 @@ async def _request_x_man(
 			except Exception as exc:
 				print(f"[X_MAN] progress update failed: {exc}", flush=True)
 
+	def print_factory_failure(factory, target_id, reason):
+		print(
+			f"[X_MAN] 製造廠失敗: {factory} (target_id={target_id}), 原因: {reason}",
+			flush=True,
+		)
+
 	attempts = attempts if attempts is not None else RecoveryLog()
 	timed_out = False
 
@@ -1717,6 +1723,7 @@ async def _request_x_man(
 				except Exception as exc:
 					await attempts.add(f"解析製造廠 @{target} 失敗", exc)
 					await report(f"⚠️ 无法解析制造厂 @{target}，跳过")
+					print_factory_failure(f"制造厂({target_no})", target, exc)
 					continue
 			else:
 				target_id = target
@@ -1775,12 +1782,13 @@ async def _request_x_man(
 					return reply_file_id
 				await attempts.add(f"{factory}回覆查無媒體")
 				await report(f"⚠️ {factory}未找到媒体")
+				print_factory_failure(factory, target_id, "回覆查無有效媒體")
 			except TimeoutError:
 				timed_out = True
 				if recovery:
 					recovery.watch(active_bot, target_id, X_MAN_PENDING_REQUEST_MESSAGE_ID, file_unique_id)
 				await attempts.add(f"{factory}在 {timeout:.0f} 秒內未完成請求")
-				print(f"[X_MAN] reply timed out: bot={target_id} file_unique_id={file_unique_id}", flush=True)
+				print_factory_failure(factory, target_id, f"等待回覆超時（{timeout:.0f} 秒）")
 				await report(f"⌛ {factory}回复超时")
 			except asyncio.CancelledError:
 				# The overall backup deadline may expire while waiting on this factory.
@@ -1789,7 +1797,7 @@ async def _request_x_man(
 				raise
 			except Exception as exc:
 				await attempts.add(f"{factory}請求失敗", exc)
-				print(f"[X_MAN] request to {target_id} failed: {exc}", flush=True)
+				print_factory_failure(factory, target_id, f"{type(exc).__name__}: {exc}")
 				await report(f"⚠️ {factory}请求失败")
 			finally:
 				if recovery:

@@ -9633,6 +9633,7 @@ async def on_takeoff_fly(
 						"回应其他旅客的发言\n\n"
 						"👎 不建议: (可能会被踢)\n"
 						"发问候语\n"
+						"标记\n"
 						"述说需要发言\n"
 						"硬要发言(问已知的问题或不知所云)\n"
 					),
@@ -9737,7 +9738,7 @@ async def on_takeoff_fly(
 		if not delivered_qty:
 			if pending_qty:
 				return {"ok": True, "answer": {"text": f"已保留 {pending_qty} 项申请，回执到达后将自动送出。", "show_alert": True}}
-			return {"ok": False, "answer": {"text": "❌ 媒体未送达，已退回时间", "show_alert": True}}
+			return {"ok": False, "answer": {"text": "❌ 媒体未送达，已退回时间 \n细节可见： https://telegra.ph/zfly-10-27 ", "show_alert": True}}
 
 		try:
 			batch_id = await _get_first_takeoff_batch_id(send_result)

@@ -2913,7 +2913,19 @@ async def _send_all_media_with_bot(
 
 	def print_item_failure(item, reason=None, *, uncertain=False):
 		index = item["_item_index"]
-		key = f"{data.get('_request_id', 'item')}.{index} 跑道={getattr(sending_bot, 'id', '?')}"
+		file_unique_id = str(item.get("file_unique_id") or "")
+		if not file_unique_id:
+			file_id = str(item.get("file_id") or "")
+			if file_id:
+				try:
+					file_unique_id = TelegramFileId.file_id_to_unique_id(file_id)
+				except Exception:
+					file_unique_id = ""
+		key = (
+			f"{data.get('_request_id', 'item')}.{index} "
+			f"跑道={getattr(sending_bot, 'id', '?')} "
+			f"file_unique_id={file_unique_id or '未知'}"
+		)
 		item_logs[index].print_failure(key, reason, uncertain=uncertain)
 
 	no_forward = bool(data.get("no_forward", False))
@@ -3053,6 +3065,7 @@ async def _send_all_media_with_bot(
 					records = await received_media_store.get_by_file_id(file_id)
 					uid = records[0]["file_unique_id"] if records else TelegramFileId.file_id_to_unique_id(file_id)
 					item_data["file_unique_id"] = uid
+				print(f"> [MEDIA_SEND] Fetch file_unique_id for file_id {file_id}: {uid}",flush=True)
 				await report_progress("⏳ 等候制造厂调度")
 				async with BACKUP_JOB_SCHEDULER.foreground():
 					await report_progress("🛠 申请班机恢复")
@@ -3077,7 +3090,7 @@ async def _send_all_media_with_bot(
 			album.prepared[item["_item_index"]] = item_data
 			await attempts.add("已取得相簿項目，等待整組傳送")
 			await record_outcome(item, "prepared")
-			await report_progress("📚 已取回，等待相册一起发送")
+			await report_progress("📚 已取回，等待发送")
 		elif replacement:
 			recovery_succeeded += 1
 			await record_outcome(item, "sent")
